@@ -1,351 +1,914 @@
 import ADDRESSES from '../../helpers/coreAssets.json'
 import { FetchOptions } from "../../adapters/types";
+import { Balances } from "@defillama/sdk";
 import { CHAIN } from "../../helpers/chains";
+import { addOneToken } from "../../helpers/prices";
+import * as sdk from "@defillama/sdk";
 
-// Shared between the volume adapter (dexs/homelander.ts) and the fee adapter
-// (fees/homelander/index.ts): everything the Homelander plugin is deployed as
-// on each chain, and one pass over a day of its pools' swaps.
+// Shared by fees/homelander and dexs/homelander: Homelander deployments, payouts and pools per chain. The TVL adapter
+// (DefiLlama-Adapters projects/mev-x-homelander) uses the same hooks and pools.
+// No contract lists its hooks or pools, so the lists below are taken from their creation events (source next to each),
+// and each run also reads those events inside its own window, so a hook or pool created later is counted from day one.
 
-export interface Distributor {
-  address: string;
-  /**
-   * What the protocol keeps of a capture, and from which block.
-   *
-   * The weights are not in the payout event: they live in the distributor's own
-   * share config, announced on chain as DefaultConfigSet / ConfigSet, and they
-   * have been changed over the life of some deployments. Reading that history
-   * on every run means scanning each distributor from its deploy block, which
-   * the public nodes on one of these chains refuse outright, so the
-   * announcements are transcribed here. Each entry is a block and what the
-   * protocol's own payout addresses added up to from that block on, out of
-   * 10,000.
-   *
-   * The protocol's addresses, for checking the entries against the chain:
-   *   0x228148889505f14602458969e36f8546cd0f0354
-   *   0xbab0cc82ca758dcfb27bbc030c554c3473959740
-   * A third recipient appears beside them on several deployments and is counted
-   * here as the pool's side, not the protocol's. Where that is wrong the
-   * protocol's share is understated, never the reverse. An empty list means no
-   * capture has settled through that distributor yet.
-   */
-  shares: [number, number][];
+/** A pool manager and the Homelander pools on it. */
+export interface HookVenue {
+  kind: "uniV4" | "pancakeCL";
+  poolManager: string;
+  /** hooks from before the SingletonHookFactory whose pools live on this manager */
+  earlierHooks?: string[];
+  /** [poolId, currency0, currency1] */
+  pools: [string, string, string][];
 }
 
 export interface ChainSettings {
   start: string;
-  /**
-   * How the pools state a swap. The extended event carries the rate the swap
-   * paid; the classic one states it in a SwapFee log beside it.
-   */
-  swapEvent?: "classic" | "extended";
-  /** the deployment's arbitrage executor, whose own legs are not trade the pool won */
-  executor?: string;
-  distributors?: Distributor[];
-  /** plugins that pay liquidity providers inside the swap and never touch a distributor */
-  donatingPlugins?: { plain?: string[]; indexedToken?: string[] };
-  /**
-   * Named pools, each as [pool, token0, token1]. Used on chains whose public
-   * nodes cannot serve a factory's PluginCreated history or a token0/token1
-   * read. A pool opened later is counted once it is added here. The pair is
-   * named with the pool so a day needs no eth_call either.
-   */
-  pools?: [string, string, string][];
-  /**
-   * The plugin factories on this chain. Each mints the per-pool plugin and
-   * announces the pool it minted it for, so the set of pools is read from the
-   * chain on every run and a pool opened later is counted without a code
-   * change. `fromBlock` is the factory's own deploy block. Omitted where the
-   * public nodes cannot serve that history; those chains name `pools` instead.
-   */
-  factories?: { address: string; fromBlock: number }[];
+  /** Homelander's arbitrage executors on this chain: their swaps are the backruns, not trade */
+  executors: string[];
+  /** ProfitDistributors that Homelander pays its captures into on this chain */
+  distributors: string[];
+  /** hooks deployed by the SingletonHookFactory; each one's pool manager, distributor and executor are read from it */
+  factoryHooks?: string[];
+  /** hooks from before the factory emitting ProfitShared, whose donatedToLps leg goes to the pool's LPs */
+  donatingHooks?: string[];
+  hookVenues?: HookVenue[];
+  /** Algebra plugin pools */
+  algebra?: {
+    /** how the pools state a swap: the extended event carries the fees, the classic one does not */
+    swapEvent: "classic" | "extended";
+    /** plugin factories: each announces the pool it installs a plugin in with PluginCreated */
+    factories: string[];
+    /** [pool, token0, token1] */
+    pools: [string, string, string][];
+  };
 }
+
+// SingletonHookFactory, same address on every chain. It deployed the Uniswap v4 hooks 0x4f006758… (2026-10) and
+// 0x5b9251d4… (2026-12-16) and the PancakeSwap Infinity hooks 0x5c9717dd… (2026-11) and 0x6107de82… (2026-12-16).
+const HOOK_FACTORY = "0xb972d7effae885202c0de695108fd659fe0c7f40";
 
 export const chainConfig: Record<string, ChainSettings> = {
   [CHAIN.BASE]: {
     start: "2026-03-26",
-    swapEvent: "extended",
-    executor: "0x3a980817e1522c532cc504dba5f5fee9e9096ac5",
+    executors: [
+      "0x3a980817e1522c532cc504dba5f5fee9e9096ac5", // Hydrex / QuickSwap Algebra plugins
+      "0x754bf5354a12ee650bf38e6d4464b7c6c64018d9", // singleton hooks
+      "0x2adab50351ed8b12fff7b4c5a3ba604f6160f295", // first per-pool-type v4 / Infinity hooks
+      "0x5278414a6f98322f2d66d0473a1b21fd84afeefd", // v4 hooks minted by the hook factory 0x54854a10c3d356f4b32429beed2e95ce270d3b35
+      "0xb590d3a1868f6b764db839ab3fd29b19eae53551", // v4 hook 0xfad27bc5…
+      "0x786d6215a31638a340d68b055be027d998390188", // v4 hook 0x1e549354…
+    ],
     distributors: [
-      // the deployment this protocol started with
-      { address: "0x53c67db91f47923d26b0b85a345e484e32a6232f", shares: [[42873122, 5000], [46026125, 2500]] },
-      { address: "0x10470434b3855016695cf18d456dae86b83e9239", shares: [[47159413, 0], [48050374, 1500]] },
-      // pays a single recipient that is not the protocol
-      { address: "0xd97d8624ee0be7b6e9b667a455a9d143df559cf3", shares: [[46030693, 0]] },
-      // per-pool configs, each the pool creator and the protocol vault at half apiece
-      { address: "0x55434f43bfb04839d53a2ca017e40614eb954b80", shares: [[46552099, 5000]] },
-      // wired to a live plugin, nothing settled through it yet
-      { address: "0x68422147999c2d22b374adc4becdf48fea9fe9cf", shares: [] },
-      // wired to a live plugin, nothing settled through it yet
-      { address: "0xc4f7a22dd6964aeb23de87bf7ab313538d16b2c2", shares: [] },
+      "0x53c67db91f47923d26b0b85a345e484e32a6232f", // Hydrex plugins
+      "0x10470434b3855016695cf18d456dae86b83e9239", // QuickSwap plugins, v4 hook 0x1e549354…, Infinity hook 0x28a06780…
+      "0xd97d8624ee0be7b6e9b667a455a9d143df559cf3", // first per-pool-type v4 / Infinity hooks, until October 2026
+      "0xdf094cbd6a52dc2d4ab373f951714fe12a4aa7d5", // first per-pool-type v4 / Infinity hooks, since October 2026
+      "0x55434f43bfb04839d53a2ca017e40614eb954b80", // v4 hooks minted by the hook factory 0x54854a10…
+      "0x8cbd8d47fcafc80c9d0118da97e73eb9f8d004d8", // singleton v4 / Infinity hooks
     ],
-    donatingPlugins: { plain: ["0xfad27bc5ef16a0a2aa3049953c25a48e8858b0c0", "0x1e549354366c480cc298919e014fb95ec0a370c0"] },
-    factories: [
-      { address: "0xa8dd4c05796801c734e99d5582e90e3a8bd88194", fromBlock: 42314036 },
-      { address: "0xc3f2be91360d9ffc874e35b111780ccfb1a3ebce", fromBlock: 46026550 },
+    // HookDeployed of the SingletonHookFactory, blocks 52641472-73345066
+    factoryHooks: ["0x4f0067581931d9205e848862a7042b5ebc11f0c0", "0x5c9717dd21055c40b498f9f38cce91fc3aaef2b8", "0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0", "0x6107de82e5895fa72a90f569478530429719d694"],
+    donatingHooks: ["0xfad27bc5ef16a0a2aa3049953c25a48e8858b0c0", "0x1e549354366c480cc298919e014fb95ec0a370c0"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 73343613
+        kind: "uniV4",
+        poolManager: "0x498581ff718922c3f8e6a244956af099b2652b2b",
+        earlierHooks: ["0xb91ca876220674c2efc20ced68de110a075250c0", "0xcc05a232b1ff40427a4bd50a19e2255ae0fa10c0", "0xfad27bc5ef16a0a2aa3049953c25a48e8858b0c0", "0x1e549354366c480cc298919e014fb95ec0a370c0"],
+        pools: [
+          ["0xeaf72d8ec30e935e2686fec164cca434bed649de7a428cdabc9070840c5ef7e5", "0x3055913c90fcc1a6ce9a358911721eeb942013a1", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0xb91ca876…, block 45739402
+          ["0x862c1adf56ba8fa642e57d2565733c0c005827946e300875d9decb836b3fafbc", "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0xcc05a232…, block 47100738
+          ["0xe4d032cb58c1a9cdb5e1f1123048ef2fe01d86ca7a144f6e44494b3382ecab05", "0x0000000000000000000000000000000000000000", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0xfad27bc5…, block 47543059
+          ["0x9cb9fc66a34de82a52dce84878851088e8fea0eb9fcd0099f208a3b51b5b7d19", "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0xfad27bc5…, block 48011587
+          ["0x0520ba367636a1ae5d80f387c3a25de728a656ac9b87bd6427413eab4159c7cb", "0x0000000000000000000000000000000000000000", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0xfad27bc5…, block 48011589
+          ["0xca7a9a04f4fbb8e4bbacd89b2597ddabdd8dfb4a6c3e6b7793ac8f75a2e5d89b", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"], // hook 0xfad27bc5…, block 48011591
+          ["0xfa93fb300cfbb7564613b4ca7b55afda685ac23e77d6a6d198688dade1129899", "0x0000000000000000000000000000000000000000", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"], // hook 0xfad27bc5…, block 48011593
+          ["0x565ddb1c37efcba63e01a2d6a434b7cbc88b9c6eb2ccc14cd92cd21fbeae5837", "0x5ab000ff9b9ffe0349ce5ffa5fd86f217c3680f5", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0xb91ca876…, block 50678680
+          ["0xd5cc4b27ce5036d08740d8308ac0c0a0a419bf215f36ee1067087c832025f017", "0x0000000000000000000000000000000000000000", "0xacfe6019ed1a7dc6f7b508c02d1b04ec88cc21bf"], // hook 0x1e549354…, block 51735701
+          ["0x8f3f4bc6b0cf67251f09f06eac49fd6789b47a0910c4e04f14a80195f9ec9d45", "0x0000000000000000000000000000000000000000", "0xacfe6019ed1a7dc6f7b508c02d1b04ec88cc21bf"], // hook 0x1e549354…, block 51735703
+          ["0x217a889776868058c6d9967820a5b604a6b799ee77f0dd03b67e74e8bbcd277a", "0x0000000000000000000000000000000000000000", "0x0b3e328455c4059eeb9e3f84b5543f74e24e7e1b"], // hook 0x4f006758…, block 52674864
+          ["0x81a41bd1d33f85fa679c57131e8dfdebdc712008e20f0416c78f1c79a7779be5", "0x0000000000000000000000000000000000000000", "0x0b3e328455c4059eeb9e3f84b5543f74e24e7e1b"], // hook 0x4f006758…, block 52675657
+          ["0xddcb8110ce4df9b6379aa423f13c8ad0f66969482c6906c60234081c8dca9ea5", "0x0000000000000000000000000000000000000000", "0x0b3e328455c4059eeb9e3f84b5543f74e24e7e1b"], // hook 0x4f006758…, block 52678325
+          ["0xde18f251af1ebbd754ee5042b8970c42d91d6fb84a438443229dfabc733f68ed", "0x0000000000000000000000000000000000000000", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x4f006758…, block 52682368
+          ["0xf8d6b95c6a27e4509a2541db16495b4b29ba815661dc19a727355df04f1d7326", "0x0000000000000000000000000000000000000000", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x4f006758…, block 52682392
+          ["0xeef4a92e9d6eb26cf20a6c54f2e5bef8919964a7f5accb327c7b9f649a1d0f12", "0x0000000000000000000000000000000000000000", "0x4200000000000000000000000000000000000006"], // hook 0x4f006758…, block 52685024
+          ["0x4487353f4867865b2406a5ad6601cdef65afe170ee908f70a215fc58f32c2db0", "0x0000000000000000000000000000000000000000", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x4f006758…, block 52686614
+          ["0xef7948150615c4361fe4bc6ba4280d76a70ab63755d23a1bba53262f6535c6b8", "0x0000000000000000000000000000000000000000", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x4f006758…, block 53156920
+        ],
+      },
+      {
+        // PancakeSwap Infinity CLPoolManager; pools naming a Homelander hook, from its Initialize events up to block 73343613
+        kind: "pancakeCL",
+        poolManager: "0xa0ffb9c1ce1fe56963b0321b32e7a0302114058b",
+        earlierHooks: ["0x2faa824200eccf26f1e597e0baf5d9b627f564be", "0x28a06780889ef258e5ca2941aa5227ce36112c00"],
+        pools: [
+          ["0x661e3498a9e14232707757bfe88701ac7196a1b66773132e14a26232b59c5c6e", "0x3055913c90fcc1a6ce9a358911721eeb942013a1", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x2faa8242…, block 45688967
+          ["0x1c69190183232a1b9ad79dab0ee36c97f591e54b5a61b6f4960f280c1b8bb67a", "0x3055913c90fcc1a6ce9a358911721eeb942013a1", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x28a06780…, block 45739293
+          ["0x87e602ebfb1eaf5b8fde005cf612fe4e91c0128c22649fcea596744095ccc403", "0x4200000000000000000000000000000000000006", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x5c9717dd…, block 58132707
+          ["0x89dbac89b864d1d96f88575e9d7976d3087f9a724ed0c11ddf6ded649b0c3591", "0x4200000000000000000000000000000000000006", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x5c9717dd…, block 58132717
+          ["0x3e7d305e91aeb7a0b489c7791f0d9053ae05f236d4534b11d2afbf8385605fdf", "0x3055913c90fcc1a6ce9a358911721eeb942013a1", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"], // hook 0x5c9717dd…, block 58216244
+        ],
+      },
     ],
+    algebra: {
+      swapEvent: "extended",
+      factories: [
+        "0xa8dd4c05796801c734e99d5582e90e3a8bd88194", // Hydrex
+        "0xc3f2be91360d9ffc874e35b111780ccfb1a3ebce", // QuickSwap
+      ],
+      pools: [
+        // PluginCreated of the Hydrex plugin factory, blocks 42314036-73343548
+        ["0xee58348059c9ad6ac345be79c399da0c200627ed", "0x4200000000000000000000000000000000000006", "0xcb585250f852c6c6bf90434ab21a00f02833a4af"],
+        ["0xb20f018dde5a6fe7f93c31da05a5da9efbc52772", "0x4200000000000000000000000000000000000006", "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42"],
+        ["0x434355f7eafcf3a5b8a6ef755505b845682f906b", "0x236aa50979d5f3de3bd1eeb40e81137f22ab794b", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"],
+        ["0xc142affc7191aa77ef644a790da10a9aa8b01f7e", "0x0b3e328455c4059eeb9e3f84b5543f74e24e7e1b", "0x4200000000000000000000000000000000000006"],
+        ["0x855fcfc162d89bb4930c746d01f25d255de5f772", "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x82dbe18346a8656dbb5e76f74bf3ae279cc16b29", "0x4200000000000000000000000000000000000006", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0xfe4d6560d04fed2c9b6b163cb88979d7cce3874a", "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"],
+        ["0x0ba69825c4c033e72309f6ac0bde0023b15cc97c", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"],
+        ["0x3f9b863ef4b295d6ba370215bcca3785fcc44f44", "0x4200000000000000000000000000000000000006", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"],
+        ["0x89f29dd355d74e57389374a2aa5f9518a1e497ac", "0x00000e7efa313f4e11bfff432471ed9423ac6b30", "0x4200000000000000000000000000000000000006"],
+        ["0x51f0b932855986b0e621c9d4db6eee1f4644d3d2", "0x00000e7efa313f4e11bfff432471ed9423ac6b30", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        // PluginCreated of the QuickSwap plugin factory, blocks 46026550-73343548
+        ["0xf52fa13e8eaa457aa48229d0617f59d39c4f0be8", "0x4200000000000000000000000000000000000006", "0x920e753d8d7d5b598063c89b6f06288803448d06"],
+        ["0xd30b9fa98713425c0302593d7f8f094be31e9710", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2"],
+        ["0x5a9ad2bb92b0b3e5c571fdd5125114e04e02be1a", "0x4200000000000000000000000000000000000006", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x74a4bf2cad1b172cdc82a5da7130c7a59eb5460b", "0x2ae3f1ec7f1f5012cfeab0185bfc7aa3cf0dec22", "0x4200000000000000000000000000000000000006"],
+        ["0x03122fc0c902d6fe9cf019e16a406eac8efa7fdd", "0x4200000000000000000000000000000000000006", "0xc1cba3fcea344f92d9239c08c0568f6f2f0ee452"],
+        ["0xacc2874ed22e811afdc47979c7b7985cced53b29", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"],
+        ["0xd800b7e8c0949dffbd59e3df9527a22e311c0e7b", "0x4200000000000000000000000000000000000006", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"],
+        ["0xe716634679af01f6511df3facf130a130927ee8c", "0x4200000000000000000000000000000000000006", "0x9bba915f036158582c20b51113b925f243a1a1a1"],
+        ["0xbe50cc9cf0905cac4f8f8453bb6c9798898658bd", "0x4200000000000000000000000000000000000006", "0x7094c27f342dbadfbbed005b219431595e33b305"],
+        ["0xeb58703922961813c19fa755e83f1396ff9c99b0", "0x236aa50979d5f3de3bd1eeb40e81137f22ab794b", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"],
+        ["0xc07fcce40b3afd2f795a5cb451a3f80737539983", "0x60a3e35cc302bfa44cb288bc5a4f316fdb1adb42", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x7b2b36840a9c74d9c55bf2fdf10ea879f0066a9f", "0x7094c27f342dbadfbbed005b219431595e33b305", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x1b30b28ae62d3103c78841a4dc0849c02c29a069", "0x2878cfc54aabdadd9bb5d70dd24d6b91485afba3", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x34069d40921abc416f1be481e87a3e3a8c4edf66", "0x096746e984e57ae9a2922a08fc969bbe76963a72", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x82ebc4d4b10c72423f200b84eb9fea5444042e59", "0x0b3e328455c4059eeb9e3f84b5543f74e24e7e1b", "0xf11d5ad2d7a8261e72e549ed0971c5207c049bc6"],
+        ["0x60a3054b0877ee617a6b23b602e2e6988bb57e7e", "0x1396aa964c6f8c8c860ce6268a7c9bafb914e753", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x0ced1345bf11471cbb0060369fa3a2ea7b653d13", "0x4200000000000000000000000000000000000006", "0x9ccd163a68e56d1079d16b25fbd69d464f657b07"],
+        ["0x7a04475ba30e9e0b8f150d8e671bee6d7f6c9dc3", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "0x9ccd163a68e56d1079d16b25fbd69d464f657b07"],
+        ["0x3a9b6feed79d45f5ddd7eedcc526f7d5a01b60fa", "0xae35ff1bc4fbb45aaeef9768a3d9610786cac98b", "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca"],
+        ["0x6ee8992c7b9b94ac8a236a6ef185e7abb1490183", "0x24d621b1f5f1cf295313c88dc331012140e52d54", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x982a372ff0ce223df31217a1c833ec35f1830343", "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf", "0xfde4c96c8593536e31f229ea8f37b2ada2699bb2"],
+        ["0xc2557d9fab0b2813188e8f69dd3704a44d42d7be", "0x36785bb0396d3717ae3ddec61a4f562b7fcd9a37", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x34fce72ec1fdf3c1286381daf7c0166a7e28e4a3", "0x3ea5fe422379c143a030ca12a82efeb81cedba67", "0xa4ec5895bdcd4b48a86839aaf0a263125eab997d"],
+        ["0x3c054e1498857d5c904ff818c876f174a87f1fe0", "0x584fbca587e2bbea9bec6cac60370f6ed20a49c4", "0xcb35efff26f7e812541c6136785ce7617daeb8fa"],
+        ["0x185d2910cf52ff2a4e33701c3336355cdf996e40", "0x715324e1567bf6c59d917edca0dea2f235a6320f", "0x83f31af747189c2fa9e5deb253200c505eff6ed2"],
+        ["0x389d135a96103a4cfda22a257aa6a15434bd0d71", "0x584fbca587e2bbea9bec6cac60370f6ed20a49c4", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x8f49706beb729c40846fd1a253b7943a071d79c1", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "0xd89d90d26b48940fa8f58385fe84625d468e057a"],
+        ["0x94a34d276ba15bd34538b32b3c6dc38fcb02c51a", "0x7f5c2b379b88499ac2b997db583f8079503f25b9", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x4a675f1b97fd5b2290700f03eca092745c398a54", "0x7094c27f342dbadfbbed005b219431595e33b305", "0x920e753d8d7d5b598063c89b6f06288803448d06"],
+        ["0x8bc201bcaf0717af33df3359d3e366492643e6aa", "0x4200000000000000000000000000000000000006", "0xcd2f22236dd9dfe2356d7c543161d4d260fd9bcb"],
+        ["0x2a8c9947c2231d4d149eb7b2b0b6f72a28f992c4", "0x6790e3e974d35c5235ab45d10ab693d9834e40d2", "0xe0b62a2a9ebe8cf78a4f385c1f553f4dfc038028"],
+        ["0x361899a2e6aab89a8153a13cd6396740938602d8", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913", "0x8c6bd57e2b893144c66865ef95cf1a6d0f82054d"],
+        ["0x001625d6422a494641dea7846517d884dd4f3d4b", "0x1cc36ae7d552b30230a00bbe82b3e8b479cf9562", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+        ["0x2998b5964c27402b46d03ed95443b2506c7a164b", "0x059960d9cd3cee9d54ba8a602d6ed42b5773b73b", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"],
+      ],
+    },
   },
   [CHAIN.FLARE]: {
     start: "2026-03-26",
-    swapEvent: "classic",
-    executor: "0xd9eb94fcd47f54f81841e6616e0a2f746556da26",
+    executors: ["0xd9eb94fcd47f54f81841e6616e0a2f746556da26"],
     distributors: [
-      { address: "0x3cf6f6201be435c0527cab7ac6724c56616e0982", shares: [[57255039, 3000], [57255471, 0], [64075166, 1500]] },
+      "0x3cf6f6201be435c0527cab7ac6724c56616e0982", // SparkDEX plugins
     ],
-    // Named rather than discovered: the public nodes on this chain do not serve
-    // the factory's PluginCreated history. Factory 0x9caa8f20b7ce0bd2d97f614a473a68ba6140970d, deploy block 56928287.
-    pools: [
-      ["0x019b44755d79df3f75611c1c98a60ceba3632fc0", ADDRESSES.flare.sFLR, ADDRESSES.flare.WFLR],
-      ["0x160fd9592585890bbcee2a9dc92a496d0958a17a", ADDRESSES.flare.sFLR, "0x4c18ff3c89632c3dd62e796c0afa5c07c4c1b2b3"],
-      ["0x19228319d394d871e78e428286418c5df3b9d857", ADDRESSES.flare.WFLR, ADDRESSES.flare.USDT0],
-      ["0x1e806f18638e2e89ab42e94a9a619ffec203b84b", "0x1502fa4be69d526124d453619276faccab275d3d", ADDRESSES.flare.FXRP],
-      ["0x26796ccb9867757cedbd62a5a9e0fa73bec8ca3b", "0x657097cc15fdec9e383db8628b57ea4a763f2ba0", ADDRESSES.flare.USDT0],
-      ["0x2a91d9296ee2fe4139b49c7071b2f29f59a9f9ae", "0x4c18ff3c89632c3dd62e796c0afa5c07c4c1b2b3", ADDRESSES.flare.FXRP],
-      ["0x321621bf87037ff2f6438530b5f0f11c8837ad22", "0x0988c6ba244a90c07a917ebe609eb3264be716ff", "0x657097cc15fdec9e383db8628b57ea4a763f2ba0"],
-      ["0x3df8071169743c2de79ec0864fc2d8ed744cb37a", ADDRESSES.flare.WFLR, "0x4c18ff3c89632c3dd62e796c0afa5c07c4c1b2b3"],
-      ["0x488d13f980609a38565cc8bddc6987f069c65749", "0x1502fa4be69d526124d453619276faccab275d3d", ADDRESSES.flare.WFLR],
-      ["0x54b971682f4438ebd0c3ff4dcba67fb7e16b9de4", "0x0988c6ba244a90c07a917ebe609eb3264be716ff", ADDRESSES.flare.WFLR],
-      ["0x5cb9513643a02ef838f64302e3e889914ed3445b", ADDRESSES.flare.WFLR, "0x657097cc15fdec9e383db8628b57ea4a763f2ba0"],
-      ["0x66050ed5ae1a455faf707b740ec63485cf105153", "0xd8bf1d2720e9ffd01a2f9a2efc3e101a05b852b4", ADDRESSES.flare.USDC_e],
-      ["0x79af232ae7ccd460439af3515022c10f5509d9f8", "0x1502fa4be69d526124d453619276faccab275d3d", "0x26a1fab310bd080542dc864647d05985360b16a5"],
-      ["0x927485d88a66253c63af9163dca5f21c25a57393", ADDRESSES.flare.FXRP, ADDRESSES.flare.USDT0],
-      ["0x9f6c46f190351275e47d7ad8d3f2c9487569211e", ADDRESSES.flare.WFLR, ADDRESSES.flare.FXRP],
-      ["0xbfe5eafd86cf270cf0ecca07f4fd0de67ee8bcfb", "0x1502fa4be69d526124d453619276faccab275d3d", ADDRESSES.flare.USDT0],
-      ["0xc39659c230b5420b571c40457c73acf4b8939aac", ADDRESSES.flare.sFLR, ADDRESSES.flare.FXRP],
-      ["0xdcea6d3d7ca3b67c02d2b242a9037f8afe613c27", ADDRESSES.flare.USDT0, ADDRESSES.flare.USDC_e],
-      ["0xea17e8634ce3a1dcea776df65b740772d43576a5", ADDRESSES.flare.sFLR, "0xd8bf1d2720e9ffd01a2f9a2efc3e101a05b852b4"],
-    ],
+    algebra: {
+      swapEvent: "classic",
+      factories: [
+        "0x9caa8f20b7ce0bd2d97f614a473a68ba6140970d", // SparkDEX
+      ],
+      pools: [
+        // PluginCreated of the SparkDEX plugin factory, blocks 56928287-77368021
+        ["0x927485d88a66253c63af9163dca5f21c25a57393", ADDRESSES.flare.FXRP, ADDRESSES.flare.USDT0],
+        ["0x9f6c46f190351275e47d7ad8d3f2c9487569211e", ADDRESSES.flare.WFLR, ADDRESSES.flare.FXRP],
+        ["0x1e806f18638e2e89ab42e94a9a619ffec203b84b", "0x1502fa4be69d526124d453619276faccab275d3d", ADDRESSES.flare.FXRP],
+        ["0xbfe5eafd86cf270cf0ecca07f4fd0de67ee8bcfb", "0x1502fa4be69d526124d453619276faccab275d3d", ADDRESSES.flare.USDT0],
+        ["0x19228319d394d871e78e428286418c5df3b9d857", ADDRESSES.flare.WFLR, ADDRESSES.flare.USDT0],
+        ["0x2a91d9296ee2fe4139b49c7071b2f29f59a9f9ae", "0x4c18ff3c89632c3dd62e796c0afa5c07c4c1b2b3", ADDRESSES.flare.FXRP],
+        ["0xdcea6d3d7ca3b67c02d2b242a9037f8afe613c27", ADDRESSES.flare.USDT0, ADDRESSES.flare.USDC_e],
+        ["0x54b971682f4438ebd0c3ff4dcba67fb7e16b9de4", "0x0988c6ba244a90c07a917ebe609eb3264be716ff", ADDRESSES.flare.WFLR],
+        ["0x019b44755d79df3f75611c1c98a60ceba3632fc0", ADDRESSES.flare.sFLR, ADDRESSES.flare.WFLR],
+        ["0x66050ed5ae1a455faf707b740ec63485cf105153", "0xd8bf1d2720e9ffd01a2f9a2efc3e101a05b852b4", ADDRESSES.flare.USDC_e],
+        ["0xea17e8634ce3a1dcea776df65b740772d43576a5", ADDRESSES.flare.sFLR, "0xd8bf1d2720e9ffd01a2f9a2efc3e101a05b852b4"],
+        ["0x79af232ae7ccd460439af3515022c10f5509d9f8", "0x1502fa4be69d526124d453619276faccab275d3d", "0x26a1fab310bd080542dc864647d05985360b16a5"],
+        ["0x488d13f980609a38565cc8bddc6987f069c65749", "0x1502fa4be69d526124d453619276faccab275d3d", ADDRESSES.flare.WFLR],
+        ["0x321621bf87037ff2f6438530b5f0f11c8837ad22", "0x0988c6ba244a90c07a917ebe609eb3264be716ff", "0x657097cc15fdec9e383db8628b57ea4a763f2ba0"],
+        ["0x26796ccb9867757cedbd62a5a9e0fa73bec8ca3b", "0x657097cc15fdec9e383db8628b57ea4a763f2ba0", ADDRESSES.flare.USDT0],
+        ["0x3df8071169743c2de79ec0864fc2d8ed744cb37a", ADDRESSES.flare.WFLR, "0x4c18ff3c89632c3dd62e796c0afa5c07c4c1b2b3"],
+        ["0x160fd9592585890bbcee2a9dc92a496d0958a17a", ADDRESSES.flare.sFLR, "0x4c18ff3c89632c3dd62e796c0afa5c07c4c1b2b3"],
+        ["0x5cb9513643a02ef838f64302e3e889914ed3445b", ADDRESSES.flare.WFLR, "0x657097cc15fdec9e383db8628b57ea4a763f2ba0"],
+        ["0xc39659c230b5420b571c40457c73acf4b8939aac", ADDRESSES.flare.sFLR, ADDRESSES.flare.FXRP],
+      ],
+    },
   },
   [CHAIN.POLYGON]: {
     start: "2026-06-10",
-    swapEvent: "classic",
-    executor: "0x6f680f333380e422d1d1071196af51a455946e35",
-    distributors: [
-      // its one announcement, at block 88,310,962, names a single recipient
-      // and it is not the protocol's
-      { address: "0xd4e31c8708d59dac665858dcc542329c15ed79a3", shares: [[88310962, 0]] },
-      // wired to a live plugin, nothing settled through it yet
-      { address: "0xd5a24b95db6a80322ea1cb6d457ecc0d129ec73b", shares: [] },
+    executors: [
+      "0x6f680f333380e422d1d1071196af51a455946e35", // QuickSwap Algebra plugins
+      "0x55391a16a65c2aed56205e67373134b2eaf3f0a5", // singleton v4 hook
     ],
-    factories: [{ address: "0xfe2041d7779a28fc6bf39223a952bad0beffd525", fromBlock: 85606804 }],
+    distributors: [
+      "0xd4e31c8708d59dac665858dcc542329c15ed79a3", // QuickSwap plugins
+      "0x35909355d73995d2231df457445b23fe0d850649", // singleton v4 hook
+    ],
+    // HookDeployed of the SingletonHookFactory, blocks 99156754-99435909
+    factoryHooks: ["0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 99435743
+        kind: "uniV4",
+        poolManager: "0x67366782805870060151383f4bbff9dab53e5cd6",
+        pools: [],
+      },
+    ],
+    algebra: {
+      swapEvent: "classic",
+      factories: [
+        "0xfe2041d7779a28fc6bf39223a952bad0beffd525", // QuickSwap
+      ],
+      pools: [
+        // PluginCreated of the QuickSwap plugin factory, blocks 85606804-99435720
+        ["0xb3fa2feb8eb215562b3a98a7eeca4a79ecf37dfc", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x989b0d542648c96950e6a84d7638c0a1e5d57d63", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619"],
+        ["0x3c5eb90b1a9c4ed87709acb5bf5b8e6455547ac5", "0x1bfd67037b42cf73acf2047067bd4f2c47d9bfd6", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619"],
+        ["0x107de47791cab115d723c85aec4b8503664efa98", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174"],
+        ["0xeabfed942cddabab020685f84c4118a646b7b9ca", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619"],
+        ["0x0f11035084aee85ee91b9d319d2f697885e909d8", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063"],
+        ["0x99da92949c86a68f7c6abc097cfb4681368a1bd1", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619"],
+        ["0x870dffb804ef241f35032754cc2b81169d2fb33a", "0x1bfd67037b42cf73acf2047067bd4f2c47d9bfd6", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x5fae79bfe01f3cf3d24da56ba58e73056ca6e747", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619", "0xb5c064f955d8e7f38fe0460c556a72987494ee17"],
+        ["0x176f13b0bb32157a612eda21d8b711cd2261b080", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xb5c064f955d8e7f38fe0460c556a72987494ee17"],
+        ["0x3e411aa4814808277c7ba5667db66ad7ced4a37e", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xb5c064f955d8e7f38fe0460c556a72987494ee17"],
+        ["0xc714155afd3e3049a47674e1c6d1f2dce03a2cd2", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x4902155f0db0a16194f25a75a280eecf406f4859", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x1a2e3edd97679fa2e17aa552a4551d70581d116a", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xf7fa2ba77c240d77a235f116667722d4eda0b564", "0xb5c064f955d8e7f38fe0460c556a72987494ee17", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x2c65517e1a64e9af16685ac365d9c71751ae9c8b", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc"],
+        ["0x58e252916a99773db29fcc71a98241a715e7ed14", "0xac0f66379a6d7801d7726d5a943356a172549adb", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xd85715662a320b296509a754541b223b830bd12f", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x8491f9f600d43b8558103adbf7b69c89428b42fb", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xcba54048594e1ad5faa35ce111c7d5e5129a9eb8"],
+        ["0xa578e940c66db325dec06abfd3b71e4ba7b02ffe", "0x99a57e6c8558bc6689f894e068733adf83c19725", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x1e0dffff4a538aee577d7e819b8a0547c1df4643", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063", "0x99a57e6c8558bc6689f894e068733adf83c19725"],
+        ["0xcea22e054b7f27911419f3d76716a9b4223f05b5", "0x99a57e6c8558bc6689f894e068733adf83c19725", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xedfa80bf92371be63bb79943f156be194c54b44f", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x60edb815e19e3270e027be1ac6f9917297a21497"],
+        ["0xff18e9751b66f43f779b5be010af99c2af7a9db4", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x49008b4866c3dc41f3ea7459a3bcade77cdd95e9"],
+        ["0x91bcfbc1aafe3f0f5e837d6532bb670f37a80a1f", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x657217af95bc1db9137edc6fb75d57ce9c12b2ce"],
+        ["0x7cd664769370fb13f3b627e93b120e5099502bc1", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x4a0105051b938707dd1442e0dbd425ae9ac0eacd"],
+        ["0x7a6e66a49643c5b039584d4f66127e8f3bb2dbaf", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x9d4de140dca190a1298a87edf629931e14f31371"],
+        ["0xb399adde2dfb2031b94a06736f25493e6ec41167", "0x06c48b625c7e8aec973199c8b0201989285c4feb", "0xa2576a5a3178637c402a3077761fbbd65321577a"],
+        ["0xcdcc608774e38a24fab35e0e3a51267fcd035685", "0x06c48b625c7e8aec973199c8b0201989285c4feb", "0x7d1fb397cf7508528fcb6895e48d6d1d94f53e32"],
+        ["0xf66bf52c532372559b2ee170d6c5f8f2705278ec", "0x06c48b625c7e8aec973199c8b0201989285c4feb", "0xaa42c3397a751f981e7b9cc98f7d67c23965e102"],
+        ["0x455aab32887c2143b5548decd4698d91991fef12", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x7d1fb397cf7508528fcb6895e48d6d1d94f53e32"],
+        ["0xe874a7e3a3af06276e8580afea52268fa7ac9836", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xaa42c3397a751f981e7b9cc98f7d67c23965e102"],
+        ["0xf95bb531c861a67c7968573416d387efb70c8345", "0x85f335926b9004ee9a9c02c77a87f1ea7902a495", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xe940e272174168b77deab9311e9c78a5924c8381", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xaf8ec65f852886798aceddda7b25bb4e20675b9a"],
+        ["0x670ab6e8962f975d0c8ee65a804f72bb252caf9c", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xbaf280b74c264a911b41341a26508eac9e74fd4f"],
+        ["0x0c7d69625d5b6cf63eb28a8774da5312963bfc58", "0x98965474ecbec2f532f1f780ee37b0b05f77ca55", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x2409ef08523d1bf97d55a66def751f7e747ee82a", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xd13dfc127036e0d3dad19e92676d419f241e4914"],
+        ["0xc381c8b79ad5ab827103f06b35d237c82c7cc585", "0x0392db6d95fc6e367cd30c7bb809090b4424b032", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x785cfa5e5bbedd68b3f992b2f388b09d789db11d", "0x0b3f868e0be5597d5db7feb59e1cadbb0fdda50a", "0xdcd768d325a0bc99cb48fb3bf54578c9ecbd7b62"],
+        ["0x4f7b3bc3251a42bd3e952ceb63ce47dc26163414", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x9c91019c3349df71ebc88ed5b54a67d9c818f812", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x36d061977c76c4ff43abe0cbc91aae0b1fb9cfc9"],
+        ["0xf59de052d1a67b882b93c278f3e0e3972e123258", "0x06c48b625c7e8aec973199c8b0201989285c4feb", "0xea6b78aa3cadd0ffefff36c4b3fd63879b3158ed"],
+        ["0x28d11117d95f60dd1210d1af10828e8be6ff1be6", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xea6b78aa3cadd0ffefff36c4b3fd63879b3158ed"],
+        ["0x887527d64994e7816b7383752af95d1d6ce4e389", "0x2278485e81b735e0f79fdca936f901d0727e6603", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xd7b80d66cd9d9a65bcbb49955ed83ae470c38661", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x81b7e9544d0e7eb3181b8d580cdffd43acd46e24"],
+        ["0xa606e0a8732f7e08bb5f1aac9c2dc52889a43af9", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x36a152253aa64a619dcc801fb2589db4bacf37d9"],
+        ["0x85e395045ee43b0d0299d2698a148ef84bee4c3f", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x6f4acf77f837463641fd732dc167c9a383cb0d88"],
+        ["0xaad6a36c11e439f103e93bee8c9a3457539e5ab0", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x4db4f5a35196c62e6f30467aafd029b1629cda86"],
+        ["0x3406485d1ae85fea6969fda60adff11efb2c9734", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x31b7bf61b7018fbd4dd6f62c15cd8a7dd6b0f4ca"],
+        ["0x8b42e836f5eba252cd39d0fb754be30d130b5750", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x7fd59bfa493b60f62310ab4ae13f762815f889ba"],
+        ["0xec8a1beb3bab7bc33a3884d8d4bcf57de551a392", "0x0ffd960881c83cd63a50d5c944c9f2b866f55a28", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063"],
+        ["0x687d448072b34675043bbd10d508d2d4160d5bd6", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063"],
+        ["0x70822031afef06632b8c8c29abd581309f59f434", "0x86e5db6e478be7d7ac8c9348612d1e1c1bbe6534", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xd050fc88e4c70028023f0366f04a4cf49937cef2", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xb8de4c6aa220600a3033f914d336288be7fd8386"],
+        ["0x4af4663873e8ed474542add58311826650900022", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x71183424a0b9a614baa94a117f17acc55be40f85"],
+        ["0x88e89e652be3b03b1447af2001e742ed9bdcf152", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x6770c04f3fddcb068a58dbf217906250292b37d2", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x74271d5f0113ed9f1b9436db2558cc175308d2bc"],
+        ["0x2a2c0dc20086a55633ef843a81fbb975fb3aaea2", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x4175272a09a8b2669bac8e1c69853352fc11500e"],
+        ["0x7f5a1e5dab800a27cc6e39c6e45ce122fa01b2a3", "0x0fe0648ec6186ae25a69885cb1d8ca1b2cc9c740", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xc7a3a569ab3ff15fbc46578e58307f5a94b2af12", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x2307f7d30e9fa17dbb28ad565829418712796510"],
+        ["0x93597fb78dcdb09b7e0061deff3cc1aa3ceb89f1", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x2da64b4b17d2edd98ae39cbeec808df28390c39d"],
+        ["0x6eb0df4b56b8c5dcbebfe55de5840fbe983faa0a", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x15f587be0b5d21f08177fd304c122bc93dabf7f1"],
+        ["0x4f6aeffdcf227956d980b8f8684258c44c8a7358", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x94b95024a97aa70627e2479a24257c5f2fb1388e"],
+        ["0x960c6dc8b3497a28a9d5dd8f3d08d9dc39d4d54d", "0x0bdcb45d4d28f86b3904e34e7dc7065bc3a927b3", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270"],
+        ["0x90457d978f080cda2acefffc7a30cea496761ef9", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xccf2c43daf898fb1e367f1af7c3b31528361f67f"],
+        ["0xa2b25d6869b9da463d347dc88ef855eeda29aad4", "0x0244b8d1b92e25179ef30e7c2b797f0cf971326a", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270"],
+        ["0x624f9417f1bfe97b1eb3dc32637e8e3b8ec3101b", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x6cc69b7897f1c52a457c0f73d357a335f4949d96", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x3717440d1a70eb60621a9661c663f570ae333ae1"],
+        ["0x6ec9e6b93ce5749493ccc16a60c7be45ce4abc66", "0x27718460e3f6b5de8353c7df7fb956a2d2c4d791", "0x8fb423b97a0620ce77972868ddaab5729185c339"],
+        ["0x2e5f01dd6cf4ab4743738326cb013b6874a48d5e", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xc0336e2b22644a48cc24910b42614c2843ad8929"],
+        ["0xb2eea6981e16a7514f051b1ccdb157d2574b5e7d", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xf6924b07160637e17846941491544fa8fe3c6aeb"],
+        ["0x71f8942c00ac69c69f75fef4ab569297bae4a88d", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x701100d19b1a93672cfe7291ea455b4220631209"],
+        ["0x6844cdeed0f67916b925a9d098708a02feeae0e7", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xdcd768d325a0bc99cb48fb3bf54578c9ecbd7b62"],
+        ["0x43f831eee7c0c40a937be15752cd60bd9f57a9c0", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xa7e72961d136f66a3add3e06d806e0357c0382ab"],
+        ["0x7121f2d1407978e87818da1bf3d239bc11dd1107", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619"],
+        ["0xc098a7d444ebd66d17cad5f10bc2427b472fba9a", "0x0566c506477cd2d8df4e0123512dbc344bd9d111", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc"],
+        ["0xba5fe3a8d0af369dc87385522573dee11dd7aadd", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x30df99e86d26e85cacb596275ed782f2cb861885"],
+        ["0x0858af6ce39e2c3969bf3f42771c8b86f7742d5a", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x53e0bca35ec356bd5dddfebbd1fc0fd03fabad39"],
+        ["0x7fdce40eb1025d3767626d1c4f3ad3607e65eb6e", "0x0b3b5b13fa312c0db1d6387241d7fc2c358ecec2", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270"],
+        ["0x1ba23dc4b7d1c6774d37ee64907dce60a21b625c", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xe960d5076cd3169c343ee287a2c3380a222e5839"],
+        ["0x07844dd085f73090306123b72167c7d3cef44dac", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x7fe088a1d3edf600727d23a8451dc2bec8c133e4"],
+        ["0x0c159c9417c17d7c786876e6a3620000e89527de", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xdddfea5f20b9979f89b3924be6f8d4ab5bd54958", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x8839e639f210b80ffea73aedf51baed8dac04499"],
+        ["0x031465c5030977f9577584e750775ce2a21e2213", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x40a5b6db4fddbd8caffa4fff99e4044d79430ca5"],
+        ["0x1a6289354fcecbf4d19ecd7f21c0c1ce7f2fdd40", "0x53e0bca35ec356bd5dddfebbd1fc0fd03fabad39", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619"],
+        ["0x463d1a0b0a6f773e03715f5054d38d25e4a0c7e9", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xf2d67c63308466de87ed35c51d1d69eb397eb9c1"],
+        ["0x9a00fb6e519b5c4b0ccfe040c9bf14d2ea776d99", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x5f1600e7adc3589a7d06d704f62bbe8fbc15cf20"],
+        ["0x7840c1d13ed0a2d54ae3acd4e4b51ca4c23ec2e1", "0x1e37b3855ca1ef46106baa162bfaf8a1e7666a5d", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc"],
+        ["0xaad26e5524ab0319cf978d80c8dfb01a2f1a3f17", "0x36a28c7c9b3dea22f07f4df67833cbe764feeeb4", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc"],
+        ["0x48740a01a8c8ddf3529a6537307c0c6a72314b72", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc", "0xb33eaad8d922b1083446dc23f610c2567fb5180f"],
+        ["0x1ee1af58cf6da3d257961b517d47152e0e827fef", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc", "0xe4bf2864ebec7b7fdf6eeca9bacae7cdfdaffe78"],
+        ["0x4f793040cdc7a3d828caf56deb5bb225f83c9034", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc", "0xb5c064f955d8e7f38fe0460c556a72987494ee17"],
+        ["0x20a49b642afc60a5cf4e38317ceb8dd616473642", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x478c45c6a19e68dc75d73176ee6b67c3f5b539fb"],
+        ["0x25dcc15b2d49aca1040c1ab55313967d8e9308d6", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xac199aa3681f13a746b35345fdb62de33ad309a6"],
+        ["0xf03489905470b9b592ff0d53b250e0db1a5e4ac2", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xe3cb87ad46e33302adae44404e8b05418302e5d0"],
+        ["0x78c3e74eb5a798ccbbaef7a3b5fa05a7e731b5a9", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x1a2281c59867815f87385e8ede11196654740ae9"],
+        ["0x609791ec2e79cd71b66578ffeec98b11a0691378", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x983a1e0fddb8496e424f6915243f16dc39083409"],
+        ["0xae2ec491345c7a363fa248f6b8a9c9ff61acb1a9", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x9334ff310f31b79556190c72414a50a4401d8310"],
+        ["0x6bf96624c3379c85e33644ae7d3493efd82bc3db", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x70f6b0652629bcdc7a126e11ed0fe3d8b1d66ac6"],
+        ["0x7bd65bbf938c73a8bae8414aacec2f747c2f476f", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xdc5ab3421852753687efb8cb365335d8f53f9a9a"],
+        ["0xb05b679cffa69b0fff5119a1b9f740c223e52c5b", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xe8e9961471c28fabd9c0f2161556e440041c8888"],
+        ["0x2698e491d8361496b9459573e3577daa677e4fa4", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xf82c6cd1bae64bf30d08b2cc9083a39389789f75"],
+        ["0xd77a4a331fb80d3bc76dcc9ae5ac5a86b4219aa4", "0x97f95fd73f7fbf89c1d5d217c0b0d0c56ba74c6f", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xb2492c76b9aa8be63533b7400cb26cc6ee8bc47d", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x5169ba84e533f5c1811bcf677cfecedab6161b5a"],
+        ["0x3f7efefa166a78ce8cb9e2cd385b6ad169ea0bf7", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xdcd768d325a0bc99cb48fb3bf54578c9ecbd7b62"],
+        ["0xf30e33b47c6c9302ab6c3fc3fd6b94476eb7aa52", "0x10fc550d91fd94568adf0a19046e76713999f8c6", "0x59a03dc7e9a1d5b24518b158348f73e5e88ebe7e"],
+        ["0x59833730815c787c377a2c9978a5d49643301d45", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xec5366c29ad913f31f64af473e580c1c408b7ef9"],
+        ["0x752a601bacfed0f501d97d365906429edb5efbb1", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x10fc550d91fd94568adf0a19046e76713999f8c6"],
+        ["0xfbe66f173e102dad11dbe063bf7ea00fdc170883", "0x1bfd67037b42cf73acf2047067bd4f2c47d9bfd6", "0xb6c3c00d730acca326db40e418353f04f7444e2b"],
+        ["0x0e18c6fa2fd6eb48b9e9be0d6df93a861b40895c", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xd8a28224358b4291cd09710969ececcafbdb2751"],
+        ["0x9806b51c8e6b21c3ae593dfefc3c742d8ade675e", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x2e6576c64b27aed687556a4ef39b1547534429ad"],
+        ["0xa9faf535baa2a48cdf7f441cd14ff168dbbf2e10", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xe1fe9d80347f4b4cee3fc503cc11bbf2c3ebc3b0"],
+        ["0x7f1aee1413c6c4ccae5e306c3a4210b1028f0911", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x24741ec60f7792268e6991024cf4f3876186aa65"],
+        ["0xd61e712102faaa8a78973355a8e948d6e4d48ded", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xc2e0fdc9da4c3863c3834c9e4c42990e6644c50c"],
+        ["0x2181ac78799af6037ef9dab479dfeb9061252699", "0x1c037a9fca50668b828905c954cabcbcf89a74d3", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x6fc7f804153bec833d4a5c6dbc8308c76436cd4e", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x959da7735a00d96f028a3518952966c9b2e93bac"],
+        ["0xbfc45f612f5be49f13668137f39d6878bbac04fa", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xbc14fc048ff04152a43934a1381db9b8db36d79c"],
+        ["0x3f1fe27df73ec2fd8c428972e617564644d73eb2", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x1741d29c1164b5608cc186ff362cdc35661dfaba"],
+        ["0xec98e3d1c9df7a7bfc10a4d74bc227d695ce68d5", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc", "0x50c40e03552a42fbe41b2507d522f56d7325d1f2"],
+        ["0x1c6c801095b6b82f3e6e2e377f753ecd21632ade", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xe01ae5e7bbdf5a01ceddbca47703bbcdb0d797ec"],
+        ["0x0aaca25c94d45d9dd4503ad0b8597f1e8a5ac0d6", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063"],
+        ["0x7e8e6c28c28038b84cb4d1961a94d0da12f70f86", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x34d8bbfd713c3a97f94105a093bb6a955c5399d8"],
+        ["0x21b267281795bda13c2a29eabb9435e4de977ead", "0xb2c63830d4478cb331142fac075a39671a5541dc", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x471c915f0af74925c12506891171045d8f051265", "0x21483a7870b9121872aedeb5a74189f1fd96b8b8", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x4d62fca4e5c7bd0df523f9cb3842e0cc84a068e9", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xfe302b8666539d5046cd9aa0707bb327f5f94c22"],
+        ["0x5cea331cf774e4919e258e7972400e5709894e29", "0x5169ba84e533f5c1811bcf677cfecedab6161b5a", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xe6d5ce0f9843148c22008340a0febcc0674a9312", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0x368d929a7502fb8b590a501ae0e3f9a0fe02ecb1"],
+        ["0x549327f3ede8f17a0a7a1d72fce02049dca115ca", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x368d929a7502fb8b590a501ae0e3f9a0fe02ecb1"],
+        ["0xaff58fb161057b3d26fd0a2318b1adc845fce106", "0x21483a7870b9121872aedeb5a74189f1fd96b8b8", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x36caaf0a3a9a17a604ee202a6ff4d8d50179184e", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x172370d5cd63279efa6d502dab29171933a610af"],
+        ["0x1e46710d473608e4dfcd312173c2594c48f307cf", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xc86bde5a6119de084d36c5018012a252d11d5bed"],
+        ["0xe2b4211eef0defc75776492adc4e5c9bd8745752", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xd492d6f18e78b9d20a794a68aa1703741b8a37e3"],
+        ["0xbda3e22778eaa10b856c250ffd09c345576c49a5", "0x55ca8078e32733d8603f07678e8a6474f7ff62d0", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x77a555e3e989d9585fd7192080e7d67ec871ba75", "0x771418b52067c9e6f2e83c582b37c63d2f1b5eef", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xa0ae9c3ce70fc22307a502a98651ff59528ce165", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xe9681e6eb29023da1d3f2c10b56adbe3128e344b"],
+        ["0x823acc959be11cbefeec014dbfbc814cc0b226d5", "0xb5c064f955d8e7f38fe0460c556a72987494ee17", "0xe9681e6eb29023da1d3f2c10b56adbe3128e344b"],
+        ["0xbb5a687e6f0ce2d3a4bfcfee40efa29ba4810ed5", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x0db4e38d0300e1e5cfc19b5a4575d6dfa7d7dafb"],
+        ["0x19424014b8f3b0ba729b0fcd7f21ec5837126dad", "0x0db4e38d0300e1e5cfc19b5a4575d6dfa7d7dafb", "0x1bfd67037b42cf73acf2047067bd4f2c47d9bfd6"],
+        ["0x04abc99bab7bf734a6dee60e6167443c6d34edb4", "0x0db4e38d0300e1e5cfc19b5a4575d6dfa7d7dafb", "0xb5c064f955d8e7f38fe0460c556a72987494ee17"],
+        ["0x08be0ca32fa09cc3abc7f83cff2fffdca2713d9e", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xa28ab9e6d0c8009709be0ca5449e8b091b27b828"],
+        ["0x4304f2ef0e999028c4ba25422b07aead283372cf", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xe9681e6eb29023da1d3f2c10b56adbe3128e344b"],
+        ["0xcfedf878a499bcf36ca40b4f0084894541b574cf", "0x0db4e38d0300e1e5cfc19b5a4575d6dfa7d7dafb", "0xe9681e6eb29023da1d3f2c10b56adbe3128e344b"],
+        ["0x771929074a70a993d15904dd07430b9f74993b5a", "0x1bdf71ede1a4777db1eebe7232bcda20d6fc1610", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x9eb7178b718249b61e093995e6845c8a66d1a8b7", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619", "0x98965474ecbec2f532f1f780ee37b0b05f77ca55"],
+        ["0x252c3c115bfd375c34d791752442488e436c4b09", "0x8ce47dc72f3a766e0bbf670fdada74a5c730b78b", "0xf083af777856148130eab500223d5fbc21338986"],
+        ["0x58debb18bb202c3904c2c1d1a739ee694c2fb59c", "0x1bfd67037b42cf73acf2047067bd4f2c47d9bfd6", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x6bc8da680213dba494b7f0ce3117f118ad7c8849", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x8f0bb8a901ee0f385301d32e8693851be60c155a"],
+        ["0x52413d61aa312273565a6e32262c765777961f84", "0x3278e16dec17aee41f6bb0a4fd8a550736331206", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x962c5f1b67c1132b3a6a17cd586c2c0237077fbd", "0xb5c064f955d8e7f38fe0460c556a72987494ee17", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xeb7737df1e032d1a31339d232d90ea8c409999a1", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xcf4504e68fb5d7632037e2e6d296c9f8ac4c729e", "0xac0f66379a6d7801d7726d5a943356a172549adb", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x1b41eeef8b907eb4d920c9eb0131aa176b5aacef", "0xb6c3c00d730acca326db40e418353f04f7444e2b", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xf868fa87cf49f80a99e971248f563f4ae9eb3e46", "0xd6df932a45c0f255f85145f286ea0b292b21c90b", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xaf00bdde22e20f9ecc675e28fbcc81789f2326d3", "0x53e0bca35ec356bd5dddfebbd1fc0fd03fabad39", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xb1a7b79608f6b7e9c98bf50de0ef0a2e79790d1f", "0x1bfd67037b42cf73acf2047067bd4f2c47d9bfd6", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x5709777eed301504ca4465e41a8944d5b1d73b8d", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x0e06d2978a236ce45f4f7cc868086d747f62458c", "0xb33eaad8d922b1083446dc23f610c2567fb5180f", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xe17e7b8a9b46a0e2bf40c01de834bd3802786712", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xac1a5a52ec219521761ba4a5933371037cbfbff6", "0x98965474ecbec2f532f1f780ee37b0b05f77ca55", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xe7eaaaf1343cd34a23a6187d3cd7d140174429b4", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xca5ab3418177579f1e6ad100ddebe9bc1ca49378", "0x172370d5cd63279efa6d502dab29171933a610af", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x0db494a4977d97ff5ed157ab7df7bc756327d800", "0xa3fa99a148fa48d14ed51d610c367c61876997f1", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x111c3ea782381ffe087caf055ebd7ee51a8d3664", "0x311434160d7537be358930def317afb606c0d737", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0xd9e3609687743772837528a990c530a1b9b3646c", "0x046e6d611939596dd2a26230f8b46e82da233be2", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x33332ad9c23e840513def94bc3a69eb220428ddc", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x486198756a30d6d3d6781dffc66c4379e259cb6a"],
+        ["0x94e9b65ff5d73bd53c1c5f0a0cd2acc119f33c98", "0xe0aea583266584dafbb3f9c3211d5588c73fea8d", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x2b1a57a802d9facda6fbf85ad4421a50b9fa7bea", "0x1bdf71ede1a4777db1eebe7232bcda20d6fc1610", "0xeb51d9a39ad5eef215dc0bf39a8821ff804a0f01"],
+        ["0x7f70bbf10288d6106b20f6485ee5538b71e09f24", "0x53c77e37a39c063dfa8651a558a79619c63524bd", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x8ef0ef28f36ed500b2bbeb0a7b18496eaef6342e", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x53c77e37a39c063dfa8651a558a79619c63524bd"],
+        ["0x815ff2536ce2bb623160ea0a80f1294c5f9add55", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xde5916b2e6e27ee811813eb65993dc9873f88b7b"],
+        ["0x885316a4e7b442a2978d418fb04d7143c25c527d", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xf407f59180ac15d9342b91211b406470131bd7fc"],
+        ["0x0073b2cf64928a73d94ed6639ffbce0ceb29a9b1", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x53c77e37a39c063dfa8651a558a79619c63524bd"],
+        ["0x9d35f6d579c90601b92d268cbd6ea1e0f4569d70", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x53e0bca35ec356bd5dddfebbd1fc0fd03fabad39"],
+        ["0xdc143f1b9ff0dceea674cdc691c984ce0e841be2", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x2973446b7763307e72ba2886fa9e28ff0215703a"],
+        ["0x5d4218e0818c006b6d14cf9f0dd683be3b867e65", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x26acbc10449a2d139a5499b7d235e91c71af3528"],
+        ["0xa6148608e5bcd65da464bf82e4fbe882b25877c9", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x65065d95e242b53f97b9af8f83713289cbdd18f2"],
+        ["0xcd92dc52f957a8e5c5087ba9d9da7afb85816794", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x3807bb7c6a584d001e095c2e6204c9f4b4c9982b"],
+        ["0x873e8e0f5e05e9bb7628643bbf0defa4c6228263", "0xa4c9a75126cbcb4b172c17306c66a887b8de3645", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x64fe52555c7a2d9a667c1cfedf70f8b22b349425", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x90c7c4125f531fd634f280e46374540365524874"],
+        ["0x8f2e3e96ca97f5918933786fd1fbeacdd312e63a", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x33add67cbd09c28a2dad4213c129435cf65a2fe3"],
+        ["0xa399b6b61b8ca01ae12698639462a243790cbdbc", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x217c07eb7b5dd6a9e2e6772c6c2e7325076a16a8"],
+        ["0xbe19fe0ed689c631a02c70f00a0bfeab35c79b93", "0x3c12f8829041bf99deaa2965014e01b750f87905", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc"],
+        ["0xa68eb26fb29a431e5d82aba14fd6c9f78f6eca3b", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x98965474ecbec2f532f1f780ee37b0b05f77ca55"],
+        ["0x46f95121ac69e0ea40ad778f61a5f37a47fb007c", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063"],
+        ["0xb756c9ddef447cf57daf3a8d04e5bd43882b73a1", "0x1bdf71ede1a4777db1eebe7232bcda20d6fc1610", "0x98965474ecbec2f532f1f780ee37b0b05f77ca55"],
+        ["0x5df81eb937ef42f41ea48f779a9ea527d79458b0", "0x553d3d295e0f695b9228246232edf400ed3560b5", "0xecb3dbc813b24bf20b22af668187a642fce325c6"],
+        ["0x33a599b288e3b6d468bdfb65fb15de831a5d0687", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xecb3dbc813b24bf20b22af668187a642fce325c6"],
+        ["0x3d85dbc78acbf3e092869cfc29c020e5974bea08", "0x220b60aeafa5cfa22d92c20dc2f0ff4a389bb152", "0xecb3dbc813b24bf20b22af668187a642fce325c6"],
+        ["0xb870145cabe06a59851dfc1332d3ab8308082d1a", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0x98965474ecbec2f532f1f780ee37b0b05f77ca55"],
+        ["0x10a9c07669f0fbb933d735ca81e1df937f8f1b95", "0x53e0bca35ec356bd5dddfebbd1fc0fd03fabad39", "0xecb3dbc813b24bf20b22af668187a642fce325c6"],
+        ["0xe598579717be54488432b937c97eed5752484f6c", "0x1bfd67037b42cf73acf2047067bd4f2c47d9bfd6", "0xecb3dbc813b24bf20b22af668187a642fce325c6"],
+        ["0xc8cfd57b4efeb33fa6286648bbfae9ecf1138060", "0x4829b32324fa4741bdc27d52a36af5684e5d1300", "0x5ba4866bf2609db34655b7d26e9cdbd278f5c372"],
+        ["0x6010760eb319ea6c1b64bca8723486d793a6f52f", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xe7c3d8c9a439fede00d2600032d5db0be71c3c29"],
+        ["0xa23618450720d80fc932b23c7d64c0ce7e8bd34b", "0x6046721786e9631aa3515a07fbb18b3666b8b3f4", "0x94bf5b67ccb461b0da831fe36e3771922b53b11a"],
+        ["0x349d20fc7bd2e04beb44f36126a4b8b9ee143c48", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xf50d05a1402d0adafa880d36050736f9f6ee7dee"],
+        ["0xf19b6cf34b89cd709634f2777c42b987b2f12445", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xba05176748347944cc26900c821abfebebc57415"],
+        ["0xc050073ded9a2ac6fe8fe886662ff8ceb65a2515", "0x831753dd7087cac61ab5644b308642cc1c33dc13", "0xb5c064f955d8e7f38fe0460c556a72987494ee17"],
+        ["0x9d4c17f2add7c44f1a56b4a0afb9e93b7f23618c", "0x0343560bd4c3a4a011624582e42ad4dd50d1acd0", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270"],
+        ["0x7c946492446a2bddee85367186b2bcf7c07aa961", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xe7bacdc20f173a8b18c7616f80b685c5b816e822"],
+        ["0x5f3cafeb46ffed27f4950269576cfb2314de0189", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xcaafe3b6d821c45825d4588cdbe3a62fa848ca69"],
+        ["0x9a3847cf27142a66465dc8d501fa9b484c44aeaa", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xcf2d6c41340ae035ba76a581acb9392d11533b70"],
+        ["0xe1c93fa919f9afc6421ce468bf29734013d69f1d", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0x53c77e37a39c063dfa8651a558a79619c63524bd"],
+        ["0x0b6eb802a1ab6094265891eea904dfb26f2bd295", "0x11cd37bb86f65419713f30673a480ea33c826872", "0xf655384ce1edd4e6956d0fcb09560f2026930750"],
+        ["0x15c53cbb30ecaec6a8c228c1944035fdfe3ad42b", "0xa1c57f48f0deb89f569dfbe6e2b7f46d33606fd4", "0xf64b60bc66e2b35b1bb15b53e42694d90780c152"],
+        ["0xdb8282edb255daeebfda08c5fb8b3bcbca2d9daa", "0x6985884c4392d348587b19cb9eaaf157f13271cd", "0xf64b60bc66e2b35b1bb15b53e42694d90780c152"],
+        ["0xb00b75c4274ff3ac587eb880b4843fce621725c8", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063", "0xae8ccaa67758d5435882ac813773be3015bf1fd5"],
+        ["0x80f553db8a9ce09caf51adc0f5262ca0ca2639c0", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x262b8aa7542004f023b0eb02bc6b96350a02b728"],
+        ["0xe5f324d796e5f6f506f7129d7fd22884cc4ba5c3", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x1d2d8be49d52633706ad0eb07d79ade60174af3d"],
+        ["0x0ae96babb3084d4a5788c242081f41fec88dcadc", "0x9f9b2a404e13463bcb57e041941add81aff4324c", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x2c59d794462158c9ae9681b5a9e95ee38d68214a", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x4b0c3ca371204013466ae290d442920afa2c33d2"],
+        ["0x6a5af53040ab038d199f75017167c625f840d266", "0x4b0c3ca371204013466ae290d442920afa2c33d2", "0xb5c064f955d8e7f38fe0460c556a72987494ee17"],
+        ["0xc7adf1569b3bca84a77dc365f3613dd61c4c4e4e", "0x4b0c3ca371204013466ae290d442920afa2c33d2", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xfcc947a6161cabd03ed0b264b13cb2fc656f9df0", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x4b0c3ca371204013466ae290d442920afa2c33d2"],
+        ["0x5f346020672567ba27711b7efc169f88fad8b694", "0x4b0c3ca371204013466ae290d442920afa2c33d2", "0x7ceb23fd6bc0add59e62ac25578270cff1b9f619"],
+        ["0xf4be55706148f0eb65b0207accc31df6dda3ce58", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x7caa1e3bc7c0ce2edc83259cee54d91661246566"],
+        ["0x64daec3128f427a437b7f76374c72b63c5e9ef80", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xef11f3988a8397549c98c3cf71840ef33c7865d5"],
+        ["0x16c8b19943bc8e14841ea9986b22547f4d6b3e9c", "0x2c89bbc92bd86f8075d1decc58c7f4e0107f286b", "0x4b0c3ca371204013466ae290d442920afa2c33d2"],
+        ["0x706bcb18c69afa613abf422659d7a86baf89f59e", "0x0f0c91c6c22a07569c0adc5f30aa3eb984cb58f1", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x3c9adbfe9d66d17e83914dca60f3756a76832d51", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f", "0xcaf864eedcc64b3c44cb43d3d07688f47974578d"],
+        ["0xd315b878b5c88216b7ba46829e80c77d8374ef99", "0x4181deed8c8733a91f7c2c89027b491eeaae8a62", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x4872cca64b7d9a5df1d1444f27215ff6d262497a", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xa34a077ad6f366c5c8864e75ba4cc09969ffc7e0"],
+        ["0xa6d24b6fdd1e9ffe8078e057c781c1ee3042226e", "0x034f49da738338caaab389baa3fc51071a2f56ab", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xfe282281d4c7bd5745d5da572ccd4ad8768a9efb", "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", "0x58a4e644e3566d915a404b6ff9162db51b1d1057"],
+        ["0x22d3976c26e70317da10c273988be63a78f77003", "0x4b0c3ca371204013466ae290d442920afa2c33d2", "0x53e0bca35ec356bd5dddfebbd1fc0fd03fabad39"],
+        ["0xe93c2e00fd39e64f161a5f276da9075c18fc3270", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x6db31fd7a8868bd9ed24371259b7677640f0e6ea"],
+        ["0xf553725a479acb2f8f5389c8bb62f661a1478042", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x82861227a43f26aca55a9007c9ab05a9ac8eac6d"],
+        ["0x5b98ae44bb6e4dc689be986529488449fbb68e3f", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xdc6dc53e65d83cb7b231b7bb7fc6a6ddfc94ae1b"],
+        ["0x903022cdb51eb855e5cbf959872ae97075ad1e36", "0x8a1358c3ba364318168333bd2790313da398e116", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xea02fe59b8263d0b6b6dfcf4fe1e80096b641562", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xfba9b8d1fa0c5fbfe625d2664df6abbadd4fda1d"],
+        ["0xee4977eea84f1cf7b54870c81b3c3b5d55840740", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x90f06e5a8928fb37fc2160ca0a7a820f3b41ae7b"],
+        ["0xf58d40de073ae621befd1b6520f12fbd7ab2ec15", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x666f011aebbe69e7b06540659cb0bd694cbd0bc1"],
+        ["0xcadfd76c70eb3662d512cbbf4f7cb5b8cde1ceae", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xa1ff055a544ae1580bbd4c7e986a96f9ad838351"],
+        ["0xc8a1cfbc885d610454c2f135cd997a6b8765ff1f", "0x29ea7e0b2a7dd4539b519cbc114231dcb7a82683", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x9934c8c79a0360c6832671168500607b83f02ab8", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x1bdf71ede1a4777db1eebe7232bcda20d6fc1610"],
+        ["0xd230c041def67f2ca2c8f52b2a1f01886587c0d8", "0x21483a7870b9121872aedeb5a74189f1fd96b8b8", "0xf655384ce1edd4e6956d0fcb09560f2026930750"],
+        ["0x2f436cb024ced0fe5b0d9b1a950f140be441043b", "0x4b0c3ca371204013466ae290d442920afa2c33d2", "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063"],
+        ["0x6ee713f422e29116b3993733fd32de5b3a903f4d", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xa2988c7ad74e8e7f42d002eb05fdb81a53f990a4"],
+        ["0xae537261c398f2cb93154ecf94aad985a903873b", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x1fa57c803bc14cf3d6d8a9eaf4f3a4e7b1dd09c3"],
+        ["0x9dfea16fb1723a5df46ded2a41ec6e8bc42cab6f", "0x4b0c3ca371204013466ae290d442920afa2c33d2", "0x6f8a06447ff6fcf75d803135a7de15ce88c1d4ec"],
+        ["0xb0d236ae2e3ba048000aca1d88a8186ae66bfdc3", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x49722857aa5249f00437dbfef7d737cc2b9b6a5a"],
+        ["0xb7b7e3909ed4ece7859d592249397ad4a467d2ca", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x49722857aa5249f00437dbfef7d737cc2b9b6a5a"],
+        ["0x60d2e514b6422922c1fa1ca48944692b9b447e8c", "0x3014d255ffda536b065fff38181d932e0784d473", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x51f72381b9ef27896d0b3d9af287af46091ef06b", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0xc5862601725c5313eae16fae5d285e8dfdf43b4b"],
+        ["0xd88767b95f61df514646540137e88d0f378a37e1", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x8c6bd57e2b893144c66865ef95cf1a6d0f82054d"],
+        ["0x7a3b943eeb1e3434a0c9eba5dfa61adb8277e23d", "0xa7c47ebe10f11a0322c40de030b770f88303a7a1", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x33c4128b5180c829d6e37e3eeee50ceddad823d8", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x190af89b71820c40d47ac36fbaed354ed8e32b63"],
+        ["0xfc7fa46b6cd8f8f39e216f955df76cf08053964f", "0xe260b2d391761398378b9b437ec5c536c0a3f719", "0xfe39f812af1ac3cff53955c5f3a2f5db0bf70dbe"],
+        ["0x35380e9c98e3dd9f44a7a097995c562eb9a54131", "0x0bc7ac7d9f591fb139bdee2ec908af59cce5f2a0", "0xe260b2d391761398378b9b437ec5c536c0a3f719"],
+        ["0x893900a49d83cf66013e5c1809ea20de22e6610b", "0xb9f9959c4a66cf81adc3d95c6644c5b6a04cd98c", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x63510fc3bb6a404289258439269554961928a20d", "0x9fd17294a5955268a4a7eb4d990d0246140b9c7f", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0x07cc846607baee81352a4a249cf2cc9cb9a72bff", "0x039e922a55d1a17442f2ad39dbbc2186e1b140eb", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270"],
+        ["0x1abafcd087c6889426a386e6708d25b123343cf2", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xc93d68fe38264aa012105f9933d85e13035eaef9"],
+        ["0x46ed2ecfd8ffc8c1f3b27567279436dcd3c77fb9", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xd1afede10f67c742f517c24d4559bded96d9817b"],
+        ["0xe3ed5d8075e74b617ebc4e2b8c3f34a1303980e9", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x82617aa52dddf5ed9bb7b370ed777b3182a30fd1"],
+        ["0xddda22068b26a0706d7ee325a54e58f5490a0c9d", "0x6669a7f2b7caaf3a0b6124956d7a718889e5b30d", "0xe260b2d391761398378b9b437ec5c536c0a3f719"],
+        ["0x8671b6168c335c02b4eef5e5ab24dbee9e4a7c7d", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x6669a7f2b7caaf3a0b6124956d7a718889e5b30d"],
+        ["0xb19f8c492a15af3bb68466f08a0044819245f6bb", "0xa273498bcce2877848d8e77f0ee8afdec218cdc6", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xac7ca7e6b56ae0d529a05e059b42d3c27d39ff9c", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x4aa7742a37879a9e058ca22b1cfe6cce04344fb1"],
+        ["0x48af390c91a44013541d31c82922dc9e63ba8e81", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xab5e9773b7a48246ed7220b101e5c8ab28caac72"],
+        ["0xe42b9996c13dd16ebb323554d333cc29b7b87f52", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x81c8bb5ace75c87e10c40ed6223992d08a97b6d3"],
+        ["0x2bf35df24f2b5a5b103a86416506d4aca3b0519b", "0x18ec0a6e18e5bc3784fdd3a3634b31245ab704f6", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x91b072951effdd971f7569677c3de54f55a1f52e", "0x00000000efe302beaa2b3e6e1b18d08d69a9012a", "0x41f00afb06cce7a7f5916f4bce88afe3f32a22c2"],
+        ["0x4444b60b02493bc615238ae58d366fd33a271b64", "0x41f00afb06cce7a7f5916f4bce88afe3f32a22c2", "0xe7c921e2f78a9bca5e959acf4517501f426bfe30"],
+        ["0x98f4980e9ba408867fe8c46831ec7d9211b6d07a", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x41f00afb06cce7a7f5916f4bce88afe3f32a22c2"],
+        ["0x421705c0b8b0d7383f432a4a547710e42e9e6564", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x41f00afb06cce7a7f5916f4bce88afe3f32a22c2"],
+        ["0xbb901f75bbd23f5e9d311f0b96fb421619f04ac4", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xb6b27f6f042bd99e913291ae1d3363f62d3de7be"],
+        ["0xae56b8711c4c529c9394beb368750e3bf9bf5b0c", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x385dba6c42725912cb0c62c2cb34785ae2848fc0"],
+        ["0x3551478cbcd8e043c29d4d516ff543d3151717f2", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x98a4a8a2259d427a391d74ff0596938b2f78a2f3"],
+        ["0x7355a6a66997f6046e038fe3db30dcf0c1a30147", "0x385dba6c42725912cb0c62c2cb34785ae2848fc0", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359"],
+        ["0x7d85bd6a6b6dc15a51a34e3733b95663641b7b51", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x21c8745b7324463e2242b3b5d9ab68ab760ce687"],
+        ["0x49cb499dc385638f4b4f2c1afcebe08e126bab2f", "0x3cbe8d8c0d1378ef87c309b1664a88d224753d43", "0xc2132d05d31c914a87c6611c10748aeb04b58e8f"],
+        ["0xf013e6a329db8e78fda73d9eca42f996d3a4947a", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x1bfd67037b42cf73acf2047067bd4f2c47d9bfd6"],
+        ["0x9cad2937cd7818bdd114430c2404e27c972e0325", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xc962b20f60578fa87ba65504a3558c2fc636449d"],
+        ["0xe8a22dc26510c88311d64f91730e7144fbdf6e53", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x59b478aba7c5a446076ad800de2b9de4c8f755ba"],
+        ["0xf295dabb468e45182b8fc0b0bea32e9c3331be16", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0xb7e08ec5fa918c336581381f7885f651b7c601b1"],
+        ["0x12395a14ee19576406996ee27d196dcc1b573119", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x52b8bf4bd0eb020b9cd809541d3e8ea2746b5ebb"],
+        ["0x5feda80777d67cc15cac9a3f95402ce6d809222b", "0x385eeac5cb85a38a9a07a70c73e0a3271cfb54a7", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc"],
+        ["0x1080f28db6561b8c7ddf1f89acdac1b2980c8edb", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x534b13d50475a2a9e0041aad7b30d8c517824bbe"],
+        ["0x8cecd8a1063bca35a48399b66f5ef22c086afd6f", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x777bfdd0b3abcc179a8e8c8201fda33e531fe846"],
+        ["0x04531fd1cbdbb05ddac84b7ac48b70c94735bbd8", "0x465c4eace8ef06a4308db2e6cce5d6f99bbb21dc", "0x53e0bca35ec356bd5dddfebbd1fc0fd03fabad39"],
+        ["0x6ebc50107647b447ffdaf7a203a415d5bc048f3d", "0x3c499c542cef5e3811e1192ce70d8cc03d5c3359", "0x8fadbe74c8fbcedda12ac51dc833c02ef7c50559"],
+        ["0xa566c4522d14e37d738975fbeddd4a41f3d807ca", "0x152678f69518f9c793d6b9b2e1f16f3c00a6923d", "0x4ed141110f6eeeaba9a1df36d8c26f684d2475dc"],
+        ["0x31cfa2d4650ed624b454e1766b0f4900ba630335", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x0f8ef370bc7dfb58a9070e523d7bc0cab5f0ddcc"],
+        ["0x74c67ed7507c13115f5555114f3c94f9ecca4178", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x9a9353d5261198812ae004b360110d2ec9dc5e70"],
+        ["0xa82747d29921c92b750b9958c8ab7c0c901af906", "0x0d500b1d8e8ef31e21c99d1db9a6444d3adf1270", "0x1f1b42ea2189b41e469467d98cb6c6d624cbbb57"],
+      ],
+    },
   },
   [CHAIN.SONEIUM]: {
     start: "2026-05-25",
-    swapEvent: "extended",
-    executor: "0x1f915fb5fb52bd32ae54d2b98009e12615605614",
+    executors: ["0x1f915fb5fb52bd32ae54d2b98009e12615605614"],
     distributors: [
-      { address: "0xab2ee1b9fce05a30e945d46477b96e9adcbb6766", shares: [[23329267, 0], [24877737, 1500]] },
+      "0xab2ee1b9fce05a30e945d46477b96e9adcbb6766", // QuickSwap plugins
     ],
-    // Named rather than discovered: the public nodes on this chain do not serve
-    // the factory's PluginCreated history. Factory 0x672bb0a1ac120cb61ecdc6d2c3aa1e042f0eb941, deploy block 22852414.
-    pools: [
-      ["0x4e13c7fd28fe96fa5992e7df7d882358629de03a", ADDRESSES.optimism.WETH_1, ADDRESSES.soneium.USDC],
-      ["0x88deb61d597bf26b643293570f5952e2adc01157", ADDRESSES.bsc.WBTC, ADDRESSES.optimism.WETH_1],
-      ["0xd8b3fbc6ab2bfab6e31a770643e40451050e9ce4", "0x13a82039af463ae967b105e4961e1a121fe543f3", ADDRESSES.optimism.WETH_1],
-      ["0xeaae7128976870fc43545c09685fc14706bfb87d", ADDRESSES.soneium.ASTAR, "0xcb46843fe775eec8499ccf18fb48b915a3dae207"],
-    ],
+    algebra: {
+      swapEvent: "extended",
+      factories: [
+        "0x672bb0a1ac120cb61ecdc6d2c3aa1e042f0eb941", // QuickSwap
+      ],
+      pools: [
+        // PluginCreated of the QuickSwap plugin factory, blocks 22852414-32362464
+        ["0x88deb61d597bf26b643293570f5952e2adc01157", "0x0555e30da8f98308edb960aa94c0db47230d2b9c", "0x4200000000000000000000000000000000000006"],
+        ["0x4e13c7fd28fe96fa5992e7df7d882358629de03a", "0x4200000000000000000000000000000000000006", "0xba9986d2381edf1da03b0b9c1f8b00dc4aacc369"],
+        ["0xeaae7128976870fc43545c09685fc14706bfb87d", "0x2cae934a1e84f693fbb78ca5ed3b0a6893259441", "0xcb46843fe775eec8499ccf18fb48b915a3dae207"],
+        ["0xd8b3fbc6ab2bfab6e31a770643e40451050e9ce4", "0x13a82039af463ae967b105e4961e1a121fe543f3", "0x4200000000000000000000000000000000000006"],
+      ],
+    },
   },
   [CHAIN.SOMNIA]: {
     start: "2026-05-25",
-    swapEvent: "classic",
-    executor: "0x1f915fb5fb52bd32ae54d2b98009e12615605614",
+    executors: ["0x1f915fb5fb52bd32ae54d2b98009e12615605614"],
     distributors: [
-      // Not transcribed, and not a verified zero: this chain's only working
-      // public node caps a log query at a thousand blocks, its explorer does
-      // not carry the address, and the announcement sits somewhere in the eight
-      // million blocks between the distributor's deployment and its first
-      // capture. Nothing here is counted as revenue until it can be read. The
-      // deployment has distributed $3.65 in total since May, so what is at
-      // stake is cents, and they are left out rather than assumed.
-      { address: "0xab2ee1b9fce05a30e945d46477b96e9adcbb6766", shares: [] },
+      "0xab2ee1b9fce05a30e945d46477b96e9adcbb6766", // QuickSwap plugins
     ],
-    // Named rather than discovered: the public nodes on this chain do not serve
-    // the factory's PluginCreated history. Factory 0x7b4553a35d3020064cb464a8d75a4735ffda15bd, deploy block 307452276.
-    pools: [
-      ["0xe5467be8b8db6b074904134e8c1a581f5565e2c3", ADDRESSES.somnia.WSOMI, ADDRESSES.somnia.USDC],
-    ],
+    algebra: {
+      swapEvent: "classic",
+      factories: [
+        "0x7b4553a35d3020064cb464a8d75a4735ffda15bd", // QuickSwap
+      ],
+      pools: [
+        // PluginCreated of the QuickSwap plugin factory, blocks 307452276-497027723
+        ["0xe5467be8b8db6b074904134e8c1a581f5565e2c3", "0x046ede9564a72571df6f5e44d0405360c0f4dcab", "0x28bec7e30e6faee657a03e19bf1128aad7632a00"],
+      ],
+    },
   },
   [CHAIN.ROBINHOOD]: {
     start: "2026-09-22",
-    distributors: [
-      // wired to a live plugin, nothing settled through it yet
-      { address: "0xedc0e156afd811c81cf58ac08cb1f986786d3a37", shares: [] },
-      // wired to a live plugin, nothing settled through it yet
-      { address: "0xd478c8a11803ae872f8394440d66cec556fdaddd", shares: [] },
+    executors: [
+      "0x56051dbb425a4a04efd924d7e00de65030b4fb7d", // singleton hooks
+      "0x7d256a95e36ae542b3379af367682fe34a8359ab", // first hooks 0xa258ae99… / 0x7da09e38…
     ],
-    donatingPlugins: { plain: ["0xa258ae996e8c887f5cbe1e0616d864eaa60c70c0"], indexedToken: ["0x7da09e3884e3041ad483053552ecc58e9b0b7454"] },
+    distributors: [
+      "0xf79a3c8326d6db648fb8ef516b9a6e91f5047701", // singleton v4 / Infinity hooks
+      "0x97d1a57e559c9ee50e3d7fdc8d387d1cc92f1b5d", // first v4 / Orvex hooks 0xa258ae99… / 0x7da09e38…
+    ],
+    // HookDeployed of the SingletonHookFactory, blocks 89298654-143351928
+    factoryHooks: ["0x4f0067581931d9205e848862a7042b5ebc11f0c0", "0x5c9717dd21055c40b498f9f38cce91fc3aaef2b8", "0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0", "0x6107de82e5895fa72a90f569478530429719d694"],
+    donatingHooks: ["0xa258ae996e8c887f5cbe1e0616d864eaa60c70c0", "0x7da09e3884e3041ad483053552ecc58e9b0b7454"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 143349638
+        kind: "uniV4",
+        poolManager: "0x8366a39cc670b4001a1121b8f6a443a643e40951",
+        earlierHooks: ["0xa258ae996e8c887f5cbe1e0616d864eaa60c70c0"],
+        pools: [
+          ["0x75edf384e958cdb6661336b545aa921403b2e655bf4401fd369fd87065d8c6f6", "0x39dbed3a2bd333467115de45665cc57f813c4571", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0xa258ae99…, block 69799954
+          ["0x8d4a1b9fc1dc6b62c717b1abdeab9a5398e6d64ae953d3056eadec8f68f747f2", "0x39dbed3a2bd333467115de45665cc57f813c4571", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0xa258ae99…, block 69799969
+          ["0x1ebe5c31d770418d4b1a0a2952d1e9a9ec54eb3106ff5831d9f89c52a5e9e126", "0x39dbed3a2bd333467115de45665cc57f813c4571", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0xa258ae99…, block 73075696
+          ["0xdf54a9758a23c3cf1a37bb2243d64ef2f1d8179174d81adc8a7b3e38edd5e45a", "0x0bd7d308f8e1639fab988df18a8011f41eacad73", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0xa258ae99…, block 74743652
+          ["0x843428d73906bc5dfeeb9187c58f6edb50ea57c37df7e760913af19be5c93702", "0x0000000000000000000000000000000000000000", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0xa258ae99…, block 74824119
+          ["0x2241e39e0cb911e4993611b4b58ad4bfc25bec20c21d5ff3f02061a5cc2e2821", "0x0bd7d308f8e1639fab988df18a8011f41eacad73", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0xa258ae99…, block 77242616
+          ["0xe4a9ec520748e8a96f1b231d975bdf78e00f8684b829ff04d0472382d769bd9d", "0x0000000000000000000000000000000000000000", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0xa258ae99…, block 77332199
+          ["0xe498b54e147e756724afd98cfa6670bf5eb054130183dafab1029f339e452658", "0x0bd7d308f8e1639fab988df18a8011f41eacad73", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x4f006758…, block 95938574
+          ["0xe18ad81f12632d8af0983a7740e2945c8b160b5852f3b2744c4ea7974f763f6e", "0x0000000000000000000000000000000000000000", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x4f006758…, block 99232609
+          ["0x610df2bd0cbfc3755ee466b26b459359e59cf442a4533b10dd0838d96beec119", "0x0000000000000000000000000000000000000000", "0x8477bb0e5aa8a687e8d16ea016c0e5db6c163030"], // hook 0x4f006758…, block 110835795
+          ["0x559c70d50bbf9e8c629358525458fc2b3b41ea735aab3ae6cfdde892077bf0b5", "0x5fc5360d0400a0fd4f2af552add042d716f1d168", "0x8477bb0e5aa8a687e8d16ea016c0e5db6c163030"], // hook 0x4f006758…, block 110839235
+          ["0xf124b911ec33be6ecdc1b157f1b28515e40289992ce7928cccc2eda6cb6f13f2", "0x5fc5360d0400a0fd4f2af552add042d716f1d168", "0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec"], // hook 0x4f006758…, block 113175034
+          ["0x7ce1353e6e1196206d3543fa638d38e2031a277e16f9a6cf606b1cbda6b46260", "0x288d5a9043fb7f5412599ea696ceaa7a28f81cca", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x4f006758…, block 119086346
+          ["0xe42f5374077f23fbbcc22f5e6e62a71e007161f7b0a53b3f8d8b9f2bb802385d", "0x32795016301359aa770958d8a8684e62279effb9", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x4f006758…, block 119105671
+          ["0x7948b39ca367cbc0f91b3897b7c59ac167f715924bbf4737387edc394e20ad7b", "0x5fc5360d0400a0fd4f2af552add042d716f1d168", "0xb15cd4c4e42cdb25fc939815711ea7875f4aa844"], // hook 0x4f006758…, block 122086620
+          ["0x1eeed9447787aa138da3c255b456efe0dbd60ea86ac4d4f0a6736f2378099ad5", "0x5fc5360d0400a0fd4f2af552add042d716f1d168", "0xc84b411cae3b86eec20e9699256be7c43b17bd35"], // hook 0x4f006758…, block 122205352
+        ],
+      },
+      {
+        // PancakeSwap Infinity CLPoolManager; pools naming a Homelander hook, from its Initialize events up to block 143349638
+        kind: "pancakeCL",
+        poolManager: "0xee04c68742e6bf434be8039580d2e89bbe55bc6f",
+        pools: [
+          ["0xa8766bbc8e6af619b6582174cfd4006b827a76632e1edaef6b7ef322a726e705", "0x0bd7d308f8e1639fab988df18a8011f41eacad73", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x5c9717dd…, block 112622040
+          ["0x90142dcc03b7221b57e48fb7563773693a5d5789c793891bebb4d21e512c6eca", "0x0bd7d308f8e1639fab988df18a8011f41eacad73", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x5c9717dd…, block 112622062
+          ["0x58472246fa2b8ac58d54748c6666b3e4ddd71971d7e1533006d785e85943eff0", "0x5fc5360d0400a0fd4f2af552add042d716f1d168", "0xd0601ce157db5bdc3162bbac2a2c8af5320d9eec"], // hook 0x5c9717dd…, block 115775821
+          ["0xccecc1821f50426aa42f5319686887ed4b4513b351802dc5b383dce13149f202", "0x190297db61e09c566ddd790bf3165067f72a3253", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x5c9717dd…, block 116417737
+        ],
+      },
+      {
+        // Orvex CLPoolManager (an Infinity fork); pools naming a Homelander hook, from its Initialize events up to block 143349638
+        kind: "pancakeCL",
+        poolManager: "0xd01c774d4a66408326bc65728ac5ae5aaf004032",
+        earlierHooks: ["0x7da09e3884e3041ad483053552ecc58e9b0b7454"],
+        pools: [
+          ["0x52ffda34c25a3dc52241dfce73607197fc535bd7d3394a7fcc1ccd76e80cbc43", "0x39dbed3a2bd333467115de45665cc57f813c4571", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x7da09e38…, block 70394179
+          ["0xfe0a66f09de2b2ce38daf07591d22ca24dc233af0dce6e1acf1e66ad39cd57c6", "0x39dbed3a2bd333467115de45665cc57f813c4571", "0x5fc5360d0400a0fd4f2af552add042d716f1d168"], // hook 0x7da09e38…, block 70394194
+        ],
+      },
+    ],
+  },
+  [CHAIN.ETHEREUM]: {
+    start: "2026-10-16",
+    executors: ["0x1b784310cfbd8791931de4367b0e3572c4ded932"],
+    distributors: [
+      "0x73c2d5b2eb82a5dffd2e882ad3b2b4a6792158a5", // singleton v4 hooks
+    ],
+    // HookDeployed of the SingletonHookFactory, blocks 26204093-26679030
+    factoryHooks: ["0x4f0067581931d9205e848862a7042b5ebc11f0c0", "0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 26679009
+        kind: "uniV4",
+        poolManager: "0x000000000004444c5dc75cb358380d2e3de08a90",
+        pools: [
+          ["0x011c4dc56b57a2ba348891baeb6d018fc0e8a172c84541f6cac9660f25216a12", "0x0000000000000000000000000000000000000000", "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"], // hook 0x4f006758…, block 26283979
+        ],
+      },
+    ],
+  },
+  [CHAIN.BSC]: {
+    start: "2026-10-15",
+    executors: ["0xaa38b22694b619d16db81f36360fb3a1461082dc"],
+    distributors: [
+      "0x9de88385a8f47a74a873d13ffc447b1b37db793a", // singleton v4 / Infinity hooks
+    ],
+    // HookDeployed of the SingletonHookFactory, blocks 127802953-140648206
+    factoryHooks: ["0x4f0067581931d9205e848862a7042b5ebc11f0c0", "0x5c9717dd21055c40b498f9f38cce91fc3aaef2b8", "0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0", "0x6107de82e5895fa72a90f569478530429719d694"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 140647653
+        kind: "uniV4",
+        poolManager: "0x28e2ea090877bf75740558f6bfb36a5ffee9e9df",
+        pools: [
+          ["0x52bf1513285a3ec1ff8bac44290c8a946eb8a716d981872e9bc9ae6c17550c7a", "0x0000000000000000000000000000000000000000", "0x55d398326f99059ff775485246999027b3197955"], // hook 0x4f006758…, block 130087198
+        ],
+      },
+      {
+        // PancakeSwap Infinity CLPoolManager; pools naming a Homelander hook, from its Initialize events up to block 140647653
+        kind: "pancakeCL",
+        poolManager: "0xa0ffb9c1ce1fe56963b0321b32e7a0302114058b",
+        pools: [
+          ["0x758264e8f96f742129e3af80843d589a66251681089721fce41859f10e71b62a", "0x55d398326f99059ff775485246999027b3197955", "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"], // hook 0x5c9717dd…, block 133893782
+          ["0xa1512dbbac0bc9a14d6a7efbf517a81a4a0e178435ede99c09d4388b4308613d", "0x55d398326f99059ff775485246999027b3197955", "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c"], // hook 0x5c9717dd…, block 133893786
+          ["0xc61046258abb04d497a882b12a88aa41bde545314225be89540e4af93c02dfa8", "0x0e09fabb73bd3ade0a17ecc321fd13a19e81ce82", "0x55d398326f99059ff775485246999027b3197955"], // hook 0x5c9717dd…, block 133930973
+        ],
+      },
+    ],
+  },
+  // chains below: Uniswap v4 hook 0x5b9251d4… deployed 2026-12-16, no pools yet
+  [CHAIN.ARBITRUM]: {
+    start: "2026-12-16",
+    executors: ["0x3604a893f4884f0b411b86ed7c79db05d82ae63d"],
+    distributors: [
+      "0xe944bb553e745c57f7967514b6f7ee2afa5cf49d",
+    ],
+    // HookDeployed of the SingletonHookFactory, blocks 533905767-535368804
+    factoryHooks: ["0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 535369286
+        kind: "uniV4",
+        poolManager: "0x360e68faccca8ca495c1b759fd9eee466db9fb32",
+        pools: [],
+      },
+    ],
+  },
+  [CHAIN.UNICHAIN]: {
+    start: "2026-12-17",
+    executors: ["0xaa38b22694b619d16db81f36360fb3a1461082dc"],
+    distributors: [
+      "0x9de88385a8f47a74a873d13ffc447b1b37db793a",
+    ],
+    // HookDeployed of the SingletonHookFactory, blocks 66746075-67111322
+    factoryHooks: ["0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 67111322
+        kind: "uniV4",
+        poolManager: "0x1f98400000000000000000000000000000000004",
+        pools: [],
+      },
+    ],
+  },
+  [CHAIN.AVAX]: {
+    start: "2026-12-17",
+    executors: ["0xaa38b22694b619d16db81f36360fb3a1461082dc"],
+    distributors: [
+      "0x9de88385a8f47a74a873d13ffc447b1b37db793a",
+    ],
+    // HookDeployed of the SingletonHookFactory, blocks 103344954-103713248
+    factoryHooks: ["0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 103713009
+        kind: "uniV4",
+        poolManager: "0x06380c0e0912312b5150364b9dc4542ba0dbbc85",
+        pools: [],
+      },
+    ],
+  },
+  [CHAIN.HYPERLIQUID]: {
+    start: "2026-12-17",
+    executors: ["0xb588fa964b55b2e28f2c5270784b5ddbd56c4dcf"],
+    distributors: [
+      "0xa5b679079ef0dc3ac4de5ad77d506f8a2a2c956b",
+    ],
+    // HookDeployed of the SingletonHookFactory, blocks 54125914-54495490
+    factoryHooks: ["0x5b9251d408c168dd00b8e1028d8e71fc6da7f0c0"],
+    hookVenues: [
+      {
+        // Uniswap v4 PoolManager; pools naming a Homelander hook, from its Initialize events up to block 54495283
+        kind: "uniV4",
+        poolManager: "0x12d4fd9c5dedd00ab8a0bce2cf0167bbf94b6b1f",
+        pools: [],
+      },
+    ],
   },
 };
 
-/** `adapter` for a SimpleAdapter: the chains it runs on and when each starts. */
-
-
-const swapClassicAbi =
-  "event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 price, uint128 liquidity, int24 tick)";
-const swapExtendedAbi =
-  "event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 price, uint128 liquidity, int24 tick, uint24 overrideFee, uint24 pluginFee)";
+const hookDeployedAbi = "event HookDeployed(address indexed hook, bytes32 salt, bytes32 initCodeHash)";
+const profitDistributedAbi = "event ProfitDistributed(address plugin, bytes32 indexed configId, address token, address swapRecipient, uint256 amount)";
+// ProfitShared(bytes32 indexed poolId, address profitToken, uint256 donatedToLps, uint256 sentToDistributor). The early
+// hook 0x1e549354… declares profitToken indexed, which leaves topic0 unchanged and moves the token from the data to
+// topics[2]; both layouts are decoded below.
+const PROFIT_SHARED_TOPIC = "0xe148ace8381a934b99dd93691856ab23793e85dcf489301da2bf54f84b93e72b";
 const pluginCreatedAbi = "event PluginCreated(address indexed pool, address plugin)";
-const swapFeeAbi = "event SwapFee(address indexed sender, uint24 overrideFee, uint24 pluginFee)";
+const algebraSwapAbi = {
+  classic: "event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 price, uint128 liquidity, int24 tick)",
+  extended: "event Swap(address indexed sender, address indexed recipient, int256 amount0, int256 amount1, uint160 price, uint128 liquidity, int24 tick, uint24 overrideFee, uint24 pluginFee)",
+};
+const initializeAbi = {
+  uniV4: "event Initialize(bytes32 indexed id, address indexed currency0, address indexed currency1, uint24 fee, int24 tickSpacing, address hooks, uint160 sqrtPriceX96, int24 tick)",
+  pancakeCL: "event Initialize(bytes32 indexed id, address indexed currency0, address indexed currency1, address hooks, uint24 fee, bytes32 parameters, uint160 sqrtPriceX96, int24 tick)",
+};
+const swapAbi = {
+  uniV4: "event Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee)",
+  pancakeCL: "event Swap(bytes32 indexed id, address indexed sender, int128 amount0, int128 amount1, uint160 sqrtPriceX96, uint128 liquidity, int24 tick, uint24 fee, uint16 protocolFee)",
+};
+const swapTopic = {
+  uniV4: "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f",
+  pancakeCL: "0x04206ad2b7c0f463bff3dd4f33c5735b0f2957a351e4f79763a4fa9e775dd237",
+};
+const poolKeysAbi = {
+  uniV4: "function poolKeys(bytes32 poolId) view returns (address currency0, address currency1, uint24 fee, int24 tickSpacing, address hooks)",
+  pancakeCL: "function poolKeys(bytes32 poolId) view returns (address currency0, address currency1, address hooks, address poolManager, uint24 fee, bytes32 parameters)",
+};
 
-// The fee fields of the Swap and SwapFee events are millionths: an Algebra
-// pool states its rate in hundredths of a basis point, so 3000 is 0.3%.
-const FEE_DENOMINATOR = 1000000n;
-// SHARE_DENOMINATOR on the distributor, whose share config weights the
-// recipients of a capture out of 10,000.
-const SHARE_DENOMINATOR = 10000n;
+const lower = (list: string[]) => Array.from(new Set(list.map((a) => a.toLowerCase())));
+const word = (data: string, i: number) => data.slice(2 + 64 * i, 2 + 64 * (i + 1));
 
-/** The protocol's weight for a capture, as it stood in the block it happened. */
-export function protocolShareBps(chain: string, distributor: string, block: number): bigint {
-  const entry = chainConfig[chain]?.distributors?.find((d) => d.address === distributor.toLowerCase());
-  let bps = 0n;
-  for (const [from, value] of entry?.shares ?? []) {
-    if (from > block) break;
-    bps = BigInt(value);
-  }
-  return bps;
-}
-
-export const shareOf = (amount: bigint, bps: bigint) => (amount * bps) / SHARE_DENOMINATOR;
-
-export interface SwapTotals {
-  /** volume, by token, excluding the plugin's own arbitrage legs */
-  volume: Record<string, bigint>;
-  /** what the trader paid in fee, by token, on the side the pool received */
-  fees: Record<string, bigint>;
-}
-
-/**
- * One pass over a day of swaps.
- *
- * Where the pools speak the classic event the rate comes from its own SwapFee
- * log, and a swap is paired with the last rate stated before it in the same
- * transaction, by log index. That is what makes a transaction swapping the same
- * pool twice come out right, and it does not depend on the order the node
- * happens to return logs in.
- *
- * The plugin's own arbitrage legs are excluded from both figures, by their
- * sender. They are not trade the pool won, the plugin prices them at a
- * millionth of a percent, and counting them would report the protocol's own
- * round trips as somebody's volume.
- */
-interface Pool {
+export interface FactoryHook {
   address: string;
-  token0: string;
-  token1: string;
+  poolManager: string;
+  distributor: string;
+  executor: string;
 }
 
 /**
- * The pools the plugin runs in on this chain.
- *
- * Where the chain names its pools, that list is used: those public nodes cannot
- * serve the factory history or an archive token read. Everywhere else each
- * plugin factory announces the pool it mints a plugin for, so one log query
- * across the factories gives the whole set as it stood on the day being read,
- * and a pool opened later needs no code change. The pair is then read from the
- * pool itself, since a PoolKey is not in the announcement.
+ * The SingletonHookFactory hooks on this chain: the listed ones plus any the factory deployed inside this window.
+ * Each hook's pool manager, distributor and executor are read at the latest block (the pool manager is immutable; a
+ * distributor or executor that was replaced stays in the chain's static lists).
  */
-export async function getPools(options: FetchOptions): Promise<Pool[]> {
-  const named = chainConfig[options.chain]?.pools;
-  if (named?.length) {
-    return named.map(([address, token0, token1]) => ({
-      address: address.toLowerCase(),
-      token0: token0.toLowerCase(),
-      token1: token1.toLowerCase(),
-    }));
-  }
-
-  const factories = chainConfig[options.chain]?.factories ?? [];
-  if (!factories.length) return [];
-
-  const logs = await options.getLogs({
-    targets: factories.map((factory) => factory.address),
-    eventAbi: pluginCreatedAbi,
-    fromBlock: Math.min(...factories.map((factory) => factory.fromBlock)),
-    cacheInCloud: true,
-  });
-  const pools = Array.from(new Set(logs.map((log) => String(log.pool).toLowerCase())));
-  if (!pools.length) return [];
-
-  const token0 = await options.api.multiCall({ abi: "address:token0", calls: pools });
-  const token1 = await options.api.multiCall({ abi: "address:token1", calls: pools });
-  return pools.map((address, i) => ({
+export async function getFactoryHooks(options: FetchOptions): Promise<FactoryHook[]> {
+  const listed = chainConfig[options.chain].factoryHooks;
+  if (!listed) return [];
+  const deployed = await options.getLogs({ target: HOOK_FACTORY, eventAbi: hookDeployedAbi });
+  const hooks = lower([...listed, ...deployed.map((log: any) => String(log.hook))]);
+  const latest = new sdk.ChainApi({ chain: options.chain });
+  const poolManagers = await latest.multiCall({ abi: "address:poolManager", calls: hooks });
+  const distributors = await latest.multiCall({ abi: "address:profitDistributor", calls: hooks });
+  const executors = await latest.multiCall({ abi: "address:mevxExecutor", calls: hooks });
+  return hooks.map((address, i) => ({
     address,
-    token0: String(token0[i]).toLowerCase(),
-    token1: String(token1[i]).toLowerCase(),
+    poolManager: String(poolManagers[i]).toLowerCase(),
+    distributor: String(distributors[i]).toLowerCase(),
+    executor: String(executors[i]).toLowerCase(),
   }));
 }
 
-export async function collectSwaps(options: FetchOptions): Promise<SwapTotals> {
+/** One payout of captured arbitrage. */
+export interface Capture {
+  token: string;
+  amount: bigint;
+}
+
+/**
+ * Every payout of captured arbitrage in the window. A capture is paid out in up to two legs, each read once:
+ *   * ProfitDistributed of a distributor: the part sent to the distributor;
+ *   * donatedToLps of a hook's ProfitShared: the part a v4 / Infinity hook donates to the pool's in-range LPs. The
+ *     same event's sentToDistributor is not read: the distributor reports it as ProfitDistributed.
+ */
+export async function getCaptures(options: FetchOptions): Promise<Capture[]> {
   const settings = chainConfig[options.chain];
-  const volume: Record<string, bigint> = {};
-  const fees: Record<string, bigint> = {};
-  const pools = await getPools(options);
-  if (!pools.length) return { volume, fees };
+  const hooks = await getFactoryHooks(options);
+  const distributors = lower([...settings.distributors, ...hooks.map((h) => h.distributor)]);
+  const donatingHooks = lower([...(settings.donatingHooks ?? []), ...hooks.map((h) => h.address)]);
+  const captures: Capture[] = [];
 
-  const executor = settings.executor?.toLowerCase();
-  const extended = settings.swapEvent === "extended";
-  const logOptions = { entireLog: true, parseLog: true };
-  const add = (bag: Record<string, bigint>, token: string, amount: bigint) => {
-    if (amount <= 0n) return;
-    bag[token] = (bag[token] ?? 0n) + amount;
-  };
-  const big = (v: any) => BigInt(v.toString());
-
-  /**
-   * The rates a classic-shape pool states beside its swaps, keyed by pool and
-   * transaction and ordered by log index. Only the pools discovered above are
-   * asked, never the chain at large.
-   */
-  const stated: Record<string, { logIndex: number; rate: bigint }[]> = {};
-  if (!extended) {
-    const feeLogs = await options.getLogs({
-      targets: pools.map((pool) => pool.address),
-      eventAbi: swapFeeAbi,
-      ...logOptions,
-    });
-    for (const log of feeLogs) {
-      const pool = String(log.address).toLowerCase();
-      (stated[`${pool}|${log.transactionHash}`] ??= []).push({
-        logIndex: Number(log.logIndex),
-        rate: big(log.args.overrideFee) + big(log.args.pluginFee),
-      });
-    }
-    for (const list of Object.values(stated)) list.sort((a, b) => a.logIndex - b.logIndex);
+  const distributed = await options.getLogs({ targets: distributors, eventAbi: profitDistributedAbi, entireLog: true, parseLog: true });
+  for (const log of distributed) {
+    const amount = BigInt(log.args.amount.toString());
+    if (amount > 0n) captures.push({ token: String(log.args.token).toLowerCase(), amount });
   }
 
-  const byPool: Record<string, { token0: string; token1: string }> = {};
-  for (const pool of pools) byPool[pool.address] = { token0: pool.token0, token1: pool.token1 };
-
-  const swaps = await options.getLogs({
-    targets: pools.map((pool) => pool.address),
-    eventAbi: extended ? swapExtendedAbi : swapClassicAbi,
-    ...logOptions,
-  });
-
-  for (const log of swaps) {
-    const pool = String(log.address).toLowerCase();
-    const tokens = byPool[pool];
-    if (!tokens) continue;
-    if (executor && String(log.args.sender).toLowerCase() === executor) continue;
-    const amount0 = big(log.args.amount0);
-    const amount1 = big(log.args.amount1);
-    add(volume, tokens.token0, amount0 < 0n ? -amount0 : amount0);
-
-    let rate = 0n;
-    if (extended) {
-      rate = big(log.args.overrideFee) + big(log.args.pluginFee);
-    } else {
-      const index = Number(log.logIndex);
-      for (const entry of stated[`${pool}|${log.transactionHash}`] ?? []) {
-        if (entry.logIndex > index) break;
-        rate = entry.rate;
-      }
+  if (donatingHooks.length) {
+    const shared = await options.getLogs({ targets: donatingHooks, topic: PROFIT_SHARED_TOPIC, entireLog: true });
+    for (const log of shared) {
+      const indexedToken = log.topics.length === 3;
+      const token = "0x" + (indexedToken ? log.topics[2].slice(26) : word(log.data, 0).slice(24));
+      const amount = BigInt("0x" + word(log.data, indexedToken ? 0 : 1));
+      if (amount > 0n) captures.push({ token, amount });
     }
-    if (rate <= 0n) continue;
+  }
+  return captures;
+}
 
-    // the fee is paid on whichever side the pool received
-    const [token, input] = amount0 > 0n ? [tokens.token0, amount0] : [tokens.token1, amount1];
-    if (input > 0n) add(fees, token, (input * rate) / FEE_DENOMINATOR);
+/** The Algebra pools the plugin runs in: the listed ones plus any a plugin factory announced inside this window. */
+async function getAlgebraPools(options: FetchOptions): Promise<Record<string, [string, string]>> {
+  const algebra = chainConfig[options.chain].algebra;
+  const pools: Record<string, [string, string]> = {};
+  if (!algebra) return pools;
+  for (const [pool, token0, token1] of algebra.pools) pools[pool.toLowerCase()] = [token0, token1];
+  const created = await options.getLogs({ targets: algebra.factories, eventAbi: pluginCreatedAbi });
+  const added = lower(created.map((log: any) => String(log.pool))).filter((pool) => !pools[pool]);
+  if (added.length) {
+    // a pool's tokens never change, so they are read at the latest block
+    const latest = new sdk.ChainApi({ chain: options.chain });
+    const token0 = await latest.multiCall({ abi: "address:token0", calls: added });
+    const token1 = await latest.multiCall({ abi: "address:token1", calls: added });
+    added.forEach((pool, i) => { pools[pool] = [token0[i], token1[i]] });
+  }
+  return pools;
+}
+
+/**
+ * The v4 / Infinity pools on a pool manager that name a Homelander hook: the listed ones, those created inside this
+ * window (Initialize), and those a factory hook captured on inside this window (ProfitShared carries the pool id; the
+ * hook returns its PoolKey), which covers a pool created after the list was made.
+ */
+async function getHookPools(options: FetchOptions, venue: HookVenue, hooks: FactoryHook[]): Promise<Record<string, [string, string]>> {
+  const pools: Record<string, [string, string]> = {};
+  for (const [id, currency0, currency1] of venue.pools) pools[id.toLowerCase()] = [currency0, currency1];
+  const venueHooks = hooks.filter((h) => h.poolManager === venue.poolManager.toLowerCase());
+  const ours = new Set(lower([...(venue.earlierHooks ?? []), ...venueHooks.map((h) => h.address)]));
+  if (!ours.size) return pools;
+
+  const initialized = await options.getLogs({ target: venue.poolManager, eventAbi: initializeAbi[venue.kind] });
+  for (const log of initialized)
+    if (ours.has(String(log.hooks).toLowerCase())) pools[String(log.id).toLowerCase()] = [log.currency0, log.currency1];
+
+  for (const hook of venueHooks) {
+    const shared = await options.getLogs({ target: hook.address, topic: PROFIT_SHARED_TOPIC, entireLog: true });
+    const ids = lower(shared.map((log: any) => String(log.topics[1]))).filter((id) => !pools[id]);
+    if (!ids.length) continue;
+    // a PoolKey never changes once the pool exists, so it is read at the latest block
+    const keys = await new sdk.ChainApi({ chain: options.chain }).multiCall({ target: hook.address, abi: poolKeysAbi[venue.kind], calls: ids });
+    ids.forEach((id, i) => { pools[id] = [keys[i].currency0, keys[i].currency1] });
+  }
+  return pools;
+}
+
+/**
+ * Volume of the pools Homelander runs in. Each swap is counted once, on the side of the pair that has a known price;
+ * Homelander's own backrun legs are left out by their sender (its executors).
+ */
+export async function addVolume(options: FetchOptions, dailyVolume: Balances) {
+  const settings = chainConfig[options.chain];
+  const hooks = await getFactoryHooks(options);
+  const executors = new Set(lower([...settings.executors, ...hooks.map((h) => h.executor)]));
+
+  const algebraPools = await getAlgebraPools(options);
+  const addresses = Object.keys(algebraPools);
+  if (addresses.length) {
+    // with hundreds of pools (QuickSwap on Polygon) one query for the Swap event over the window, filtered here, is far
+    // cheaper than one query per pool
+    const where = addresses.length > 100 ? { noTarget: true } : { targets: addresses };
+    const swaps = await options.getLogs({ ...where, eventAbi: algebraSwapAbi[settings.algebra!.swapEvent], entireLog: true, parseLog: true });
+    for (const log of swaps) {
+      const pool = algebraPools[String(log.address).toLowerCase()];
+      if (!pool || executors.has(String(log.args.sender).toLowerCase())) continue;
+      const [token0, token1] = pool;
+      addOneToken({ chain: options.chain, balances: dailyVolume, token0, amount0: log.args.amount0, token1, amount1: log.args.amount1 });
+    }
   }
 
-  return { volume, fees };
+  for (const venue of settings.hookVenues ?? []) {
+    const pools = await getHookPools(options, venue, hooks);
+    const ids = Object.keys(pools);
+    if (!ids.length) continue;
+    // eth_getLogs takes an array at a topic position as an OR filter: one query covers every hooked pool
+    const swaps = await options.getLogs({ target: venue.poolManager, eventAbi: swapAbi[venue.kind], topics: [swapTopic[venue.kind], ids as any] });
+    for (const log of swaps) {
+      const pool = pools[String(log.id).toLowerCase()];
+      if (!pool || executors.has(String(log.sender).toLowerCase())) continue;
+      addOneToken({ chain: options.chain, balances: dailyVolume, token0: pool[0], amount0: log.amount0, token1: pool[1], amount1: log.amount1 });
+    }
+  }
 }
